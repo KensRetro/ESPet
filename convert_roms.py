@@ -16,9 +16,8 @@ BASIC4_PARTS = [
 ]
 
 PET_SINGLE_ROMS = [
-    # (Input filename in raw_roms/, C array name, Expected byte size)
-    ("edit-4-40-n-50Hz.901498-01.bin", "pet_rom_edit40", 2048),
-    ("edit-4-80-b-50Hz.901474-04.bin", "pet_rom_edit80", 2048),
+    ("edit-4-40-n-60Hz.901499-01.bin", "pet_rom_edit40", 2048),
+    ("edit-4-80-b-60Hz.901474-03.bin", "pet_rom_edit80", 2048),
     ("kernal-4.901465-22.bin",         "pet_rom_kernal", 4096),
 ]
 
@@ -31,7 +30,7 @@ SUPERPET_ROMS = [
     ("waterloo-f000.901898-05.bin", "superpet_rom_f000", 4096),
 ]
 
-FONT_ROM = ("characters-2.901447-10.bin", 2048)
+FONT_ROM = ("characters.901640-01.bin", 4096)
 
 
 def load_rom(filename, expected_size, errors):
@@ -108,7 +107,6 @@ def build_superpet_roms(errors):
     for _, var_name, _ in SUPERPET_ROMS:
         out.append(format_1d_array(var_name, banks[var_name]))
 
-    # Append your exact inline ROM lookup function
     out.append("""inline uint8_t readSuperPetEmbeddedROM(uint16_t addr) {
   switch ((addr >> 12) & 0x0F) {
     case 0xA: return pgm_read_byte(&superpet_rom_a000[addr & 0x0FFF]);
@@ -126,10 +124,8 @@ def build_superpet_roms(errors):
         f.write("\n".join(out))
     print("  -> Generated superpet_roms.h\n")
     return True
-
-
 def build_font_rom(errors):
-    print("Building font.h...")
+    print("Building font_rom.h...")
     fname, size = FONT_ROM
     data = load_rom(fname, size, errors)
     if data is None:
@@ -139,15 +135,17 @@ def build_font_rom(errors):
         "// Auto-generated for ESPet by convert_roms.py",
         "#pragma once",
         "#include <Arduino.h>\n",
-        "const uint8_t cbm_font[2][128][8] PROGMEM = {",
+        "const uint8_t superpet_font_rom[4][128][8] PROGMEM = {",
     ]
 
     bank_labels = [
-        "  // === BANK 0: Exact PET ROM Dump (Upper/Graphics) ===",
-        "  // === BANK 1: Exact PET Lowercase & Uppercase ROM Dump ===",
+        "  // === BANK 0 ($000-$3FF): PET Uppercase / Graphics ===",
+        "  // === BANK 1 ($400-$7FF): PET Business / Lowercase ===",
+        "  // === BANK 2 ($800-$BFF): SuperPET True ASCII ===",
+        "  // === BANK 3 ($C00-$FFF): SuperPET Waterloo APL ===",
     ]
 
-    for bank in range(2):
+    for bank in range(4):
         out.append(bank_labels[bank])
         out.append("  {")
         for ch in range(128):
@@ -159,9 +157,9 @@ def build_font_rom(errors):
 
     out.append("};\n")
 
-    with open("font.h", "w", encoding="utf-8") as f:
+    with open("font_rom.h", "w", encoding="utf-8") as f:
         f.write("\n".join(out))
-    print("  -> Generated font.h\n")
+    print("  -> Generated font_rom.h\n")
     return True
 
 
@@ -189,7 +187,7 @@ def main():
         print("\nPlease check the files in 'raw_roms/' and run again.")
         sys.exit(1)
 
-    print("Success! All three headers (pet_roms.h, superpet_roms.h, font.h) are ready for Arduino IDE.")
+    print("Success! All three headers (pet_roms.h, superpet_roms.h, font_rom.h) are ready for Arduino IDE.")
 
 
 if __name__ == "__main__":
