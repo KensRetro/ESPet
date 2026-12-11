@@ -1,11 +1,26 @@
+/*
+ * ============================================================================
+ *  CYCLE-ACCURATE NMOS MOS 6502 CPU EMULATOR
+ *  Includes BCD Decimal Mode, Page-Crossing Penalties & NMOS JMP ($xxFF) Wrap
+ * ============================================================================
+ */
+
 #pragma once
+
+// ============================================================================
+//  INCLUDES & BUS HOOKS
+// ============================================================================
 #include <Arduino.h>
 
 extern uint8_t pet_read(uint16_t addr);
 extern void    pet_write(uint16_t addr, uint8_t val);
 
+// ============================================================================
+//  MOS 6502 CPU CLASS
+// ============================================================================
 class CPU6502 {
 public:
+  // --- CPU Registers & Interrupt State ---
   uint8_t  A  = 0x00;
   uint8_t  X  = 0x00;
   uint8_t  Y  = 0x00;
@@ -21,6 +36,10 @@ public:
     FLAG_C = (1 << 0), FLAG_Z = (1 << 1), FLAG_I = (1 << 2), FLAG_D = (1 << 3),
     FLAG_B = (1 << 4), FLAG_U = (1 << 5), FLAG_V = (1 << 6), FLAG_N = (1 << 7)
   };
+
+  // ==========================================================================
+  //  ---- FLAG, STACK & RESET HELPERS ----
+  // ==========================================================================
 
   inline void setFlag(uint8_t f, bool v) { if (v) P |= f; else P &= ~f; }
   inline bool getFlag(uint8_t f) const   { return (P & f) != 0; }
@@ -42,6 +61,10 @@ public:
 
   void triggerNMI() { nmiPending = true; }
   void triggerIRQ() { irqPending = true; }
+
+  // ==========================================================================
+  //  ---- SINGLE-INSTRUCTION STEP EXECUTION ----
+  // ==========================================================================
 
   uint8_t step() {
     if (nmiPending) {
@@ -68,6 +91,7 @@ public:
     uint8_t cycles = 2;
     uint16_t addr = 0;
 
+    // --- Addressing Mode Helpers ---
     auto addrImm = [&]() -> uint16_t { return PC++; };
     auto addrZP  = [&]() -> uint16_t { return pet_read(PC++); };
     auto addrZPX = [&]() -> uint16_t { return (pet_read(PC++) + X) & 0xFF; };
@@ -105,6 +129,7 @@ public:
       return res;
     };
 
+    // --- ALU & Branch Helpers ---
     auto opADC = [&](uint8_t val) {
       uint8_t c = getFlag(FLAG_C) ? 1 : 0;
       if (getFlag(FLAG_D)) {
@@ -162,9 +187,9 @@ public:
         PC = nextPC;
       }
     };
-
+    // --- Opcode Execution Dispatch ---
     switch (op) {
-      // --- Load / Store ---
+      // Load / Store
       case 0xA9: A = pet_read(addrImm()); updateNZ(A); cycles = 2; break;
       case 0xA5: A = pet_read(addrZP());  updateNZ(A); cycles = 3; break;
       case 0xB5: A = pet_read(addrZPX()); updateNZ(A); cycles = 4; break;
@@ -202,7 +227,7 @@ public:
       case 0x94: pet_write(addrZPX(), Y); cycles = 4; break;
       case 0x8C: pet_write(addrAbs(), Y); cycles = 4; break;
 
-      // --- Transfers & Stack ---
+      // Transfers & Stack
       case 0xAA: X = A; updateNZ(X); break;
       case 0xA8: Y = A; updateNZ(Y); break;
       case 0x8A: A = X; updateNZ(A); break;
@@ -215,7 +240,7 @@ public:
       case 0x68: A = pop(); updateNZ(A); cycles = 4; break;
       case 0x28: P = (pop() & ~FLAG_B) | FLAG_U; cycles = 4; break;
 
-      // --- Logical (AND, ORA, EOR, BIT) ---
+      // Logical (AND, ORA, EOR, BIT)
       case 0x29: A &= pet_read(addrImm()); updateNZ(A); cycles = 2; break;
       case 0x25: A &= pet_read(addrZP());  updateNZ(A); cycles = 3; break;
       case 0x35: A &= pet_read(addrZPX()); updateNZ(A); cycles = 4; break;
@@ -246,7 +271,7 @@ public:
       case 0x24: { uint8_t v = pet_read(addrZP());  setFlag(FLAG_Z, (A & v) == 0); setFlag(FLAG_V, v & 0x40); setFlag(FLAG_N, v & 0x80); cycles = 3; break; }
       case 0x2C: { uint8_t v = pet_read(addrAbs()); setFlag(FLAG_Z, (A & v) == 0); setFlag(FLAG_V, v & 0x40); setFlag(FLAG_N, v & 0x80); cycles = 4; break; }
 
-      // --- Arithmetic & Compares ---
+      // Arithmetic & Compares
       case 0x69: opADC(pet_read(addrImm())); cycles = 2; break;
       case 0x65: opADC(pet_read(addrZP()));  cycles = 3; break;
       case 0x75: opADC(pet_read(addrZPX())); cycles = 4; break;
@@ -282,7 +307,7 @@ public:
       case 0xC4: opCMP(Y, pet_read(addrZP()));  cycles = 3; break;
       case 0xCC: opCMP(Y, pet_read(addrAbs())); cycles = 4; break;
 
-      // --- Increments / Decrements ---
+      // Increments / Decrements
       case 0xE6: addr = addrZP();  { uint8_t v = pet_read(addr) + 1; pet_write(addr, v); updateNZ(v); cycles = 5; break; }
       case 0xF6: addr = addrZPX(); { uint8_t v = pet_read(addr) + 1; pet_write(addr, v); updateNZ(v); cycles = 6; break; }
       case 0xEE: addr = addrAbs(); { uint8_t v = pet_read(addr) + 1; pet_write(addr, v); updateNZ(v); cycles = 6; break; }
@@ -298,7 +323,7 @@ public:
       case 0xCA: X--; updateNZ(X); break;
       case 0x88: Y--; updateNZ(Y); break;
 
-      // --- Shifts & Rotates ---
+      // Shifts & Rotates
       case 0x0A: setFlag(FLAG_C, A & 0x80); A <<= 1; updateNZ(A); break;
       case 0x06: addr = addrZP();  { uint8_t v = pet_read(addr); setFlag(FLAG_C, v & 0x80); v <<= 1; pet_write(addr, v); updateNZ(v); cycles = 5; break; }
       case 0x16: addr = addrZPX(); { uint8_t v = pet_read(addr); setFlag(FLAG_C, v & 0x80); v <<= 1; pet_write(addr, v); updateNZ(v); cycles = 6; break; }
@@ -316,12 +341,14 @@ public:
       case 0x36: addr = addrZPX(); { uint8_t v = pet_read(addr); uint8_t c = getFlag(FLAG_C) ? 1 : 0; setFlag(FLAG_C, v & 0x80); v = (v << 1) | c; pet_write(addr, v); updateNZ(v); cycles = 6; break; }
       case 0x2E: addr = addrAbs(); { uint8_t v = pet_read(addr); uint8_t c = getFlag(FLAG_C) ? 1 : 0; setFlag(FLAG_C, v & 0x80); v = (v << 1) | c; pet_write(addr, v); updateNZ(v); cycles = 6; break; }
       case 0x3E: addr = addrAbsX(false); { uint8_t v = pet_read(addr); uint8_t c = getFlag(FLAG_C) ? 1 : 0; setFlag(FLAG_C, v & 0x80); v = (v << 1) | c; pet_write(addr, v); updateNZ(v); cycles = 7; break; }
+
       case 0x6A: { uint8_t c = getFlag(FLAG_C) ? 0x80 : 0; setFlag(FLAG_C, A & 0x01); A = (A >> 1) | c; updateNZ(A); break; }
       case 0x66: addr = addrZP();  { uint8_t v = pet_read(addr); uint8_t c = getFlag(FLAG_C) ? 0x80 : 0; setFlag(FLAG_C, v & 0x01); v = (v >> 1) | c; pet_write(addr, v); updateNZ(v); cycles = 5; break; }
       case 0x76: addr = addrZPX(); { uint8_t v = pet_read(addr); uint8_t c = getFlag(FLAG_C) ? 0x80 : 0; setFlag(FLAG_C, v & 0x01); v = (v >> 1) | c; pet_write(addr, v); updateNZ(v); cycles = 6; break; }
       case 0x6E: addr = addrAbs(); { uint8_t v = pet_read(addr); uint8_t c = getFlag(FLAG_C) ? 0x80 : 0; setFlag(FLAG_C, v & 0x01); v = (v >> 1) | c; pet_write(addr, v); updateNZ(v); cycles = 6; break; }
       case 0x7E: addr = addrAbsX(false); { uint8_t v = pet_read(addr); uint8_t c = getFlag(FLAG_C) ? 0x80 : 0; setFlag(FLAG_C, v & 0x01); v = (v >> 1) | c; pet_write(addr, v); updateNZ(v); cycles = 7; break; }
-      // --- Jumps & Calls ---
+
+      // Jumps & Calls
       case 0x4C: PC = addrAbs(); cycles = 3; break;
       case 0x6C: {
         uint16_t ptr = addrAbs();
@@ -330,11 +357,12 @@ public:
         PC = (hi << 8) | lo;
         cycles = 5;
         break;
-      } 
+      }
       case 0x20: { uint16_t target = addrAbs(); push16(PC - 1); PC = target; cycles = 6; break; }
       case 0x60: PC = pop16() + 1; cycles = 6; break;
       case 0x40: P = (pop() & ~FLAG_B) | FLAG_U; PC = pop16(); cycles = 6; break;
-      // --- Branches ---
+
+      // Branches
       case 0x10: opBranch(!getFlag(FLAG_N)); break;
       case 0x30: opBranch( getFlag(FLAG_N)); break;
       case 0x50: opBranch(!getFlag(FLAG_V)); break;
@@ -343,7 +371,8 @@ public:
       case 0xB0: opBranch( getFlag(FLAG_C)); break;
       case 0xD0: opBranch(!getFlag(FLAG_Z)); break;
       case 0xF0: opBranch( getFlag(FLAG_Z)); break;
-      // --- Flags & System ---
+
+      // Flags & System
       case 0x18: setFlag(FLAG_C, false); break;
       case 0x38: setFlag(FLAG_C, true);  break;
       case 0x58: setFlag(FLAG_I, false); break;
@@ -352,17 +381,20 @@ public:
       case 0xD8: setFlag(FLAG_D, false); break;
       case 0xF8: setFlag(FLAG_D, true);  break;
       case 0xEA: break;
+
       case 0x00:
-      PC++;
-      push16(PC);
-      push(P | FLAG_B | FLAG_U);
-      setFlag(FLAG_I, true);
-      PC = pet_read(0xFFFE) | (pet_read(0xFFFF) << 8);
-      cycles = 7;
-      break;
+        PC++;
+        push16(PC);
+        push(P | FLAG_B | FLAG_U);
+        setFlag(FLAG_I, true);
+        PC = pet_read(0xFFFE) | (pet_read(0xFFFF) << 8);
+        cycles = 7;
+        break;
+
       default:
-      break;
+        break;
     }
+
     totalCycles += cycles;
     return cycles;
   }

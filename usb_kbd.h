@@ -1,29 +1,39 @@
+/*
+ * ============================================================================
+ *  USB HID KEYBOARD TO COMMODORE PET 10x8 MATRIX TRANSLATOR
+ *  Supports PET 4032 Graphics Keyboard & PET 8032/SuperPET Business Keyboard
+ * ============================================================================
+ */
+
 #pragma once
+
+// ============================================================================
+//  INCLUDES, EXTERNAL STATE & SYSTEM HOTKEY FLAGS
+// ============================================================================
 #include <Arduino.h>
 #include <EspUsbHost.h>
 
-// External keyboard matrix & mode flags
 extern volatile uint8_t kbdMatrix[10];
 extern volatile bool    is80ColMode;
 extern volatile bool    menuActive;
 extern volatile bool    helpActive;
 extern volatile uint8_t hardwareModel;
-extern const uint8_t    pet_rom_edit80[2048] PROGMEM;
 
-// Flag triggered when F12 is pressed to open the System Menu
-volatile bool menuToggleRequested = false;
-// Flag triggered when F1 is pressed to open the Help Screen
-volatile bool helpToggleRequested = false;
-// Flag triggered when F9 is pressed to Cold Reset the PET
-volatile bool rebootRequested = false;
+volatile bool helpToggleRequested     = false;  // F1:  Toggle Help / Diagnostics
+volatile bool testCardToggleRequested = false;  // F2:  Toggle RGB222 VGA Test Card
+volatile bool rebootRequested         = false;  // F9:  Cold Reset PET
+volatile bool themeCycleRequested     = false;  // F10: Cycle Color Theme Presets
+volatile bool defaultsResetRequested  = false;  // F11: Reset Settings to Default
+volatile bool menuToggleRequested     = false;  // F12: Toggle System Menu
 
-// --- PET Keyboard Matrix Helper ---
+// ============================================================================
+//  ---- PET 4032 GRAPHICS KEYBOARD MATRIX (VERIFIED FROM $E73E) ----
+// ============================================================================
 // Each matrix entry encodes: (row << 4) | col, or 0xFF if unmapped
+// Left Shift = Row 8, Col 0 (0x80) | Right Shift = Row 8, Col 5 (0x85)
 #define PET_KEY(r, c) (((r) << 4) | (c))
 #define PET_NONE      0xFF
 
-// --- 1. Exact PET 4032 Graphics Keyboard Matrix (Verified from $E73E reverse scan) ---
-// Left Shift = Row 8, Col 0 (0x80) | Right Shift = Row 8, Col 5 (0x85)
 const uint8_t hidToPet40[128] = {
   PET_NONE, PET_NONE, PET_NONE, PET_NONE,
   PET_KEY(4,0), // 0x04: A
@@ -63,7 +73,7 @@ const uint8_t hidToPet40[128] = {
   PET_KEY(2,7), // 0x26: 9
   PET_KEY(8,6), // 0x27: 0
   PET_KEY(6,5), // 0x28: Return
-  PET_NONE,     // 0x29: Escape -> No function in 4032 mode (still exits System Menu / Help)
+  PET_NONE,     // 0x29: Escape (exits System Menu / Help)
   PET_KEY(1,7), // 0x2A: Backspace -> DEL
   PET_KEY(9,0), // 0x2B: Tab -> RVS ON/OFF
   PET_KEY(9,2), // 0x2C: Space
@@ -87,7 +97,7 @@ const uint8_t hidToPet40[128] = {
   PET_KEY(0,6), // 0x4A: Home -> CLR/HOME
   PET_NONE,     // 0x4B: Page Up
   PET_KEY(1,7), // 0x4C: Delete -> DEL
-  PET_NONE,     // 0x4D: End -> Unmapped
+  PET_NONE,     // 0x4D: End
   PET_NONE,     // 0x4E: Page Down
   PET_KEY(0,7), // 0x4F: Right Arrow -> CRSR Right
   PET_KEY(0,7), // 0x50: Left Arrow -> CRSR Left (auto-shifted)
@@ -105,15 +115,17 @@ const uint8_t hidToPet40[128] = {
   PET_KEY(8,6), PET_KEY(9,6)                // 0x62-0x63: KP 0, KP .
 };
 
-// --- 2. PET 8032 / SuperPET Business Keyboard Matrix (Self-Calibrated from $E6D0) ---
+// ============================================================================
+//  ---- PET 8032 / SUPERPET BUSINESS KEYBOARD MATRIX ($E6D0) ----
+// ============================================================================
 uint8_t hidToPet80[128];
-uint8_t pet80ShiftCode = PET_KEY(6,0);
+uint8_t pet80ShiftCode = PET_KEY(6, 0);
 uint8_t pet80Key1 = PET_NONE, pet80Key2 = PET_NONE, pet80Key6 = PET_NONE, pet80Key7 = PET_NONE;
 uint8_t pet80Key8 = PET_NONE, pet80Key9 = PET_NONE, pet80Key0 = PET_NONE;
 uint8_t pet80KeySemi = PET_NONE, pet80KeyColon = PET_NONE, pet80KeyMinus = PET_NONE;
 uint8_t pet80KeyUpArrow = PET_NONE, pet80KeyLeftArrow = PET_NONE;
 
-void buildPet80Keymap() {
+inline void buildPet80Keymap() {
   for (int i = 0; i < 128; i++) hidToPet80[i] = PET_NONE;
 
   pet80ShiftCode = PET_KEY(6, 0); // Left Shift / Lock (6,0); Right Shift is (6,6)
@@ -200,9 +212,7 @@ void buildPet80Keymap() {
   hidToPet80[0x37] = PET_KEY(6, 3);  // .
   hidToPet80[0x38] = PET_KEY(8, 6);  // /
 
-  // Dedicated Business Numeric Keypad:
-  // - In SuperPET mode (hardwareModel == 3): dedicated keypad matrix for Waterloo Shift+KP PF commands
-  // - In 8032 / 8096 modes: standard PC keypad digits & operators
+  // Dedicated Business Numeric Keypad
   hidToPet80[0x54] = PET_KEY(8, 6);  // KP /
   hidToPet80[0x55] = PET_KEY(9, 5);  // KP * (shifted :)
   hidToPet80[0x56] = PET_KEY(0, 3);  // KP -
@@ -222,30 +232,31 @@ void buildPet80Keymap() {
     hidToPet80[0x62] = PET_KEY(7, 4);  // KP 0  (Shift+KP0 = Insert Line)
     hidToPet80[0x63] = PET_KEY(6, 4);  // KP .  (Shift+KP. = Delete Line)
   } else {
-    // PET 8032 / 8096: match PC keyboard legends (KP0..9 -> 0..9, KP. -> .)
     for (uint8_t i = 0; i < 9; i++) {
       hidToPet80[0x59 + i] = hidToPet80[0x1E + i];
     }
     hidToPet80[0x62] = hidToPet80[0x27]; // KP 0 -> 0
     hidToPet80[0x63] = hidToPet80[0x37]; // KP . -> .
   }
-
   // Extra PC Keys -> Business Keyboard Special Keys
   hidToPet80[0x4B] = PET_KEY(8, 0);  // Page Up -> OFF/RVS
   hidToPet80[0x4D] = PET_KEY(7, 6);  // End -> REPEAT
   hidToPet80[0x4E] = PET_KEY(3, 6);  // Page Down -> @
+
 }
 
-// Queue of recent HID keycodes & ASCII chars for navigating/typing in the F12 System Menu
+// ============================================================================
+//  ---- MENU KEY QUEUE & USB HOST INITIALIZATION ----
+// ============================================================================
 volatile uint8_t menuLastKey  = 0;
 volatile char    menuLastChar = 0;
 
-char hidKeyToAscii(uint8_t key, uint8_t modifiers) {
+inline char hidKeyToAscii(uint8_t key, uint8_t modifiers) {
   bool shift = (modifiers & 0x22) != 0;
-  if (key >= 0x04 && key <= 0x1D) { // A-Z
+  if (key >= 0x04 && key <= 0x1D) {
     return (char)((shift ? 'A' : 'a') + (key - 0x04));
   }
-  if (key >= 0x1E && key <= 0x27) { // 1-9, 0
+  if (key >= 0x1E && key <= 0x27) {
     const char norm[10] = {'1','2','3','4','5','6','7','8','9','0'};
     const char shft[10] = {'!','@','#','$','%','^','&','*','(',')'};
     return shift ? shft[key - 0x1E] : norm[key - 0x1E];
@@ -268,71 +279,62 @@ char hidKeyToAscii(uint8_t key, uint8_t modifiers) {
 }
 
 EspUsbHost usbKbd;
+volatile bool usbKbdSeen = false;
 
-void initUsbKeyboard() {
+inline void initUsbKeyboard() {
   buildPet80Keymap();
 
   usbKbd.onKeyboard([](const EspUsbHostKeyboardEvent& ev) {
-    if (ev.pressed && ev.keycode != 0x3A && ev.keycode != 0x42 && ev.keycode != 0x45) {
+    usbKbdSeen = true;
+    if (ev.pressed &&
+        ev.keycode != 0x3A && ev.keycode != 0x3B &&
+        ev.keycode != 0x42 && ev.keycode != 0x43 &&
+        ev.keycode != 0x44 && ev.keycode != 0x45) {
       menuLastKey  = ev.keycode;
       menuLastChar = hidKeyToAscii(ev.keycode, ev.modifiers);
     }
   });
 
   usbKbd.onKeyboardState([](const EspUsbHostKeyboardState& st) {
-    static bool f1WasDown = false;
-    static bool f9WasDown = false;
-    static bool f12WasDown = false;
-    static uint32_t lastF1Ms = 0;
-    static uint32_t lastF9Ms = 0;
-    static uint32_t lastF12Ms = 0;
+    usbKbdSeen = true;
+    static bool f1WasDown = false, f2WasDown = false, f9WasDown = false;
+    static bool f10WasDown = false, f11WasDown = false, f12WasDown = false;
+    static uint32_t lastF1Ms = 0, lastF2Ms = 0, lastF9Ms = 0;
+    static uint32_t lastF10Ms = 0, lastF11Ms = 0, lastF12Ms = 0;
+    uint32_t now = millis();
 
     bool f1Down = st.isDown(0x3A);
-    if (f1Down && !f1WasDown) {
-      uint32_t now = millis();
-      if (now - lastF1Ms > 250) {
-        lastF1Ms = now;
-        helpToggleRequested = true;
-      }
-    }
+    if (f1Down && !f1WasDown && (now - lastF1Ms > 250)) { lastF1Ms = now; helpToggleRequested = true; }
     f1WasDown = f1Down;
 
+    bool f2Down = st.isDown(0x3B);
+    if (f2Down && !f2WasDown && (now - lastF2Ms > 250)) { lastF2Ms = now; testCardToggleRequested = true; }
+    f2WasDown = f2Down;
+
     bool f9Down = st.isDown(0x42);
-    if (f9Down && !f9WasDown) {
-      uint32_t now = millis();
-      if (now - lastF9Ms > 250) {
-        lastF9Ms = now;
-        rebootRequested = true;
-      }
-    }
+    if (f9Down && !f9WasDown && (now - lastF9Ms > 250)) { lastF9Ms = now; rebootRequested = true; }
     f9WasDown = f9Down;
 
+    bool f10Down = st.isDown(0x43);
+    if (f10Down && !f10WasDown && (now - lastF10Ms > 250)) { lastF10Ms = now; themeCycleRequested = true; }
+    f10WasDown = f10Down;
+
+    bool f11Down = st.isDown(0x44);
+    if (f11Down && !f11WasDown && (now - lastF11Ms > 250)) { lastF11Ms = now; defaultsResetRequested = true; }
+    f11WasDown = f11Down;
+
     bool f12Down = st.isDown(0x45);
-    if (f12Down && !f12WasDown) {
-      uint32_t now = millis();
-      if (now - lastF12Ms > 250) {
-        lastF12Ms = now;
-        menuToggleRequested = true;
-      }
-    }
+    if (f12Down && !f12WasDown && (now - lastF12Ms > 250)) { lastF12Ms = now; menuToggleRequested = true; }
     f12WasDown = f12Down;
 
     static bool numLockWasDown = false;
     static bool numLockOff = false;
     bool numLockDown = st.isDown(0x53);
-    if (numLockDown && !numLockWasDown) {
-      numLockOff = !numLockOff;
-    }
+    if (numLockDown && !numLockWasDown) numLockOff = !numLockOff;
     numLockWasDown = numLockDown;
 
-    if (menuActive || helpActive) {
-      for (int r = 0; r < 10; r++) kbdMatrix[r] = 0xFF;
-      return;
-    }
-
-    for (int r = 0; r < 10; r++) {
-      kbdMatrix[r] = 0xFF;
-    }
+    for (int r = 0; r < 10; r++) kbdMatrix[r] = 0xFF;
+    if (menuActive || helpActive) return;
 
     bool rawShift = (st.modifiers & 0x22) != 0;
     bool rawAlt   = (st.modifiers & 0x44) != 0;
@@ -380,51 +382,46 @@ void initUsbKeyboard() {
         if (key == 0x4C) petShift = false;
         if (key == 0x4A && rawShift) petShift = true;
       } else {
-        // --- PET 8032 / SUPERPET BUSINESS KEYBOARD MAPPING ---
         petShift = (rawShift || rawAlt);
 
-        // In 8032 / 8096 modes (hardwareModel != 3):
-        // Support secondary navigation functions on keypad keys when Shift is held OR NumLock is OFF
         if (hardwareModel != 3 && (rawShift || numLockOff)) {
           switch (key) {
-            case 0x5F: petCode = PET_KEY(8, 4); petShift = false; break; // KP7 -> HOME
-            case 0x60: petCode = PET_KEY(5, 4); petShift = true;  break; // KP8 -> CRSR UP
-            case 0x5C: petCode = PET_KEY(0, 5); petShift = true;  break; // KP4 -> CRSR LEFT
-            case 0x5E: petCode = PET_KEY(0, 5); petShift = false; break; // KP6 -> CRSR RIGHT
-            case 0x5A: petCode = PET_KEY(5, 4); petShift = false; break; // KP2 -> CRSR DOWN
-            case 0x62: petCode = PET_KEY(4, 7); petShift = true;  break; // KP0 -> INST
-            case 0x63: petCode = PET_KEY(4, 7); petShift = false; break; // KP. -> DEL
+            case 0x5F: petCode = PET_KEY(8, 4); petShift = false; break;
+            case 0x60: petCode = PET_KEY(5, 4); petShift = true;  break;
+            case 0x5C: petCode = PET_KEY(0, 5); petShift = true;  break;
+            case 0x5E: petCode = PET_KEY(0, 5); petShift = false; break;
+            case 0x5A: petCode = PET_KEY(5, 4); petShift = false; break;
+            case 0x62: petCode = PET_KEY(4, 7); petShift = true;  break;
+            case 0x63: petCode = PET_KEY(4, 7); petShift = false; break;
             case 0x59: case 0x5B: case 0x5D: case 0x61:
             case 0x4B: case 0x4D: case 0x4E:
-              petCode = PET_NONE; break; // Ignore KP1/KP3/KP5/KP9/End/PgDn/PgUp in 8032 mode
+              petCode = PET_NONE; break;
             default:
               break;
           }
         }
 
-        // Standard shifted punctuation & symbols on 8032 / SuperPET Business Keyboard
         if (!rawShift && (key == 0x2E || key == 0x34 || key == 0x57 || key == 0x55)) {
           petShift = true;
         } else if (rawShift && !(hardwareModel != 3 && (key >= 0x59 && key <= 0x63))) {
           switch (key) {
-            case 0x1F: petCode = PET_KEY(3, 6);     petShift = false; break; // Shift+2 -> @
-            case 0x23: petCode = pet80KeyUpArrow;   petShift = false; break; // Shift+6 -> ^ (Up Arrow)
-            case 0x24: petCode = pet80Key6;         petShift = true;  break; // Shift+7 -> &
-            case 0x25: petCode = pet80KeyColon;     petShift = true;  break; // Shift+8 -> *
-            case 0x26: petCode = pet80Key8;         petShift = true;  break; // Shift+9 -> (
-            case 0x27: petCode = pet80Key9;         petShift = true;  break; // Shift+0 -> )
-            case 0x2D: petCode = pet80KeyLeftArrow; petShift = false; break; // Shift+- -> <- (Left Arrow)
-            case 0x2E: petCode = pet80KeySemi;      petShift = true;  break; // Shift+= -> +
-            case 0x33: petCode = pet80KeyColon;     petShift = false; break; // Shift+; -> :
-            case 0x34: petCode = pet80Key2;         petShift = true;  break; // Shift+' -> "
+            case 0x1F: petCode = PET_KEY(3, 6);     petShift = false; break;
+            case 0x23: petCode = pet80KeyUpArrow;   petShift = false; break;
+            case 0x24: petCode = pet80Key6;         petShift = true;  break;
+            case 0x25: petCode = pet80KeyColon;     petShift = true;  break;
+            case 0x26: petCode = pet80Key8;         petShift = true;  break;
+            case 0x27: petCode = pet80Key9;         petShift = true;  break;
+            case 0x2D: petCode = pet80KeyLeftArrow; petShift = false; break;
+            case 0x2E: petCode = pet80KeySemi;      petShift = true;  break;
+            case 0x33: petCode = pet80KeyColon;     petShift = false; break;
+            case 0x34: petCode = pet80Key2;         petShift = true;  break;
             default:   petShift = true; break;
           }
         }
 
-        // Auto-shifted navigation keys (Left Arrow, Up Arrow, Insert, Shift+Home)
         if (key == 0x50 || key == 0x52 || key == 0x49) petShift = true;
-        if (key == 0x4C) petShift = false; // Delete / KP Del -> unshifted DEL
-        if (key == 0x4A && rawShift) petShift = true; // Shift+Home -> CLR
+        if (key == 0x4C) petShift = false;
+        if (key == 0x4A && rawShift) petShift = true;
       }
 
       if (petCode != PET_NONE) {
@@ -437,24 +434,10 @@ void initUsbKeyboard() {
     if (!anyNonModifierKey && rawShift) petShift = true;
 
     if (petShift) {
-      if (is80ColMode) {
-        kbdMatrix[6] &= ~(1 << 0); // 8032 / 8096 / SuperPET Left Shift (Row 6, Col 0)
-      } else {
-        kbdMatrix[8] &= ~(1 << 0); // PET 4032 Left Shift (Row 8, Col 0)
-      }
+      if (is80ColMode) kbdMatrix[6] &= ~(1 << 0);
+      else kbdMatrix[8] &= ~(1 << 0);
     }
   });
 
-  // Force a 40ms USB SE0 bus reset (D- and D+ LOW) so any attached keyboard re-enumerates cleanly on boot
-  pinMode(19, OUTPUT);
-  pinMode(20, OUTPUT);
-  digitalWrite(19, LOW);
-  digitalWrite(20, LOW);
-  delay(40);
-  pinMode(19, INPUT);
-  pinMode(20, INPUT);
-  delay(10);
-
   usbKbd.begin();
 }
-

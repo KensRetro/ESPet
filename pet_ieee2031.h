@@ -1,42 +1,49 @@
+/*
+ * ============================================================================
+ *  COMMODORE 2031 IEEE-488 SINGLE DISK DRIVE EMULATOR (CBM DOS V2.6 2031)
+ *  Supports LittleFS folders (/prg, /prg/SUBDIR) and .D64 Disk Images
+ * ============================================================================
+ */
+
 #pragma once
+
+// ============================================================================
+//  INCLUDES
+// ============================================================================
 #include <Arduino.h>
 #include <LittleFS.h>
-#include "cpu6809.h"
-
-extern CPU6809 cpu6809;
-extern uint8_t* superRom24K;
-extern volatile bool cpu6809Active;
-volatile bool traceAfterHeader = false;
+#include "pet_tap_decoder.h"
 
 // ============================================================================
-// Commodore 2031 IEEE-488 Single Disk Drive Emulator (CBM DOS V2.6 2031)
-// Supports LittleFS folders (/prg, /prg/SUBDIR) AND .D64 Disk Images!
+//  COMMODORE 2031 DRIVE STRUCT
 // ============================================================================
-
 struct Commodore2031 {
   static constexpr size_t PRG_BUF_SIZE = 32768;
 
+  // --- Device & Channel State ---
   uint8_t deviceNum = 8;
   uint8_t busDevice = 0;
   uint8_t secAddr = 0;
   bool listening = false;
   bool talking = false;
 
-  String activeDrive = "/prg";  // Can be "/prg", "/prg/SUB", or "/prg/IMAGE.D64"
+  String activeDrive = "/prg";
   char cmdBuf[128] = { 0 };
   size_t cmdLen = 0;
   String statusMsg = "73,CBM DOS V2.6 2031,00,00\r";
   bool hasError = false;
   size_t statusPos = 0;
 
+  // --- File & PSRAM Stream Buffers ---
   File activeFile;
-  uint8_t* prgMemBuf = nullptr;  // Allocated in PSRAM when writing or injecting a PRG
+  uint8_t* prgMemBuf = nullptr;
   size_t prgMemLen = 0;
   size_t prgMemPos = 0;
   bool isMemPrg = false;
   bool isMemWrite = false;
   String memWriteName = "";
 
+  // --- D64 Sector Streaming State ---
   bool isD64Stream = false;
   File d64StreamImg;
   uint8_t d64CurT = 0, d64CurS = 0;
@@ -44,12 +51,13 @@ struct Commodore2031 {
   size_t d64SecPos = 0, d64SecEnd = 0;
   size_t talkByteCount = 0;
 
+  // --- Directory Listing Buffer ---
   uint8_t dirBuf[2048];
   size_t dirLen = 0;
   size_t dirPos = 0;
   bool isDir = false;
 
-  // Physical IEEE-488 Bus Lines Driven by 2031 (Active-LOW bus, inverted by MC3446)
+  // --- IEEE-488 Bus Lines (Active-LOW, inverted by MC3446) ---
   uint8_t dataIn = 0xFF;
   bool davIn = true;
   bool nrfdIn = true;
@@ -61,6 +69,10 @@ struct Commodore2031 {
   uint8_t talkState = 0;
   uint8_t latchedByte = 0x00;
   bool latchedIsLast = false;
+
+  // ==========================================================================
+  //  ---- BUFFER & D64 GEOMETRY HELPERS ----
+  // ==========================================================================
 
   bool ensurePrgBuf() {
     if (!prgMemBuf) {
@@ -76,7 +88,6 @@ struct Commodore2031 {
     return u.endsWith(".D64");
   }
 
-  // Standard 35/40-track D64 byte offset lookup (256 bytes/sector)
   static int32_t d64SectorOffset(uint8_t track, uint8_t sector) {
     if (track < 1 || track > 40) return -1;
     static const uint8_t spt[41] = {
@@ -141,11 +152,9 @@ struct Commodore2031 {
     statusMsg = msg + "\r";
     statusPos = 0;
     int code = msg.toInt();
-    // CBM DOS codes 00 (OK), 01 (FILES SCRATCHED), and 73 (DOS POWER-UP BANNER) are non-error states
     hasError = (code >= 20 && code != 73);
   }
 
-  // Create a blank, formatted 35-track (174,848 byte) D64 disk image
   static bool createBlankD64(const String& path, const char* diskName = "PET FLASH DISK") {
     File f = LittleFS.open(path, "w");
     if (!f) return false;
@@ -157,15 +166,16 @@ struct Commodore2031 {
         return false;
       }
     }
+
     // Track 18, Sector 0: BAM
     memset(sec, 0, 256);
     sec[0] = 18;
-    sec[1] = 1;     // First dir track/sector
-    sec[2] = 0x41;  // DOS version 'A'
+    sec[1] = 1;
+    sec[2] = 0x41;
     for (uint8_t t = 1; t <= 35; t++) {
       uint8_t spt = d64SectorsPerTrack(t);
       int off = 4 + (t - 1) * 4;
-      sec[off] = (t == 18) ? (spt - 2) : spt;  // Track 18 uses sec 0 & 1
+      sec[off] = (t == 18) ? (spt - 2) : spt;
       uint32_t mask = (1UL << spt) - 1;
       if (t == 18) mask &= ~0x03UL;
       sec[off + 1] = mask & 0xFF;
@@ -192,8 +202,10 @@ struct Commodore2031 {
     f.close();
     return true;
   }
+  // ==========================================================================
+  //  ---- D64 FILE READ, WRITE & SCRATCH OPERATIONS ----
+  // ==========================================================================
 
-  // Open a PRG, SEQ, or USR file from the mounted .D64 for streaming (supports any file size)
   bool d64ReadPrg(String rawName, bool loadToMemBuf = false) {
     if (d64StreamImg) d64StreamImg.close();
     isD64Stream = false;
@@ -203,7 +215,8 @@ struct Commodore2031 {
 
     rawName.trim();
     if (rawName.startsWith("@")) rawName = rawName.substring(1);
-    if (rawName.length() >= 7 && (rawName.startsWith("disk/0.") || rawName.startsWith("DISK/0.") || rawName.startsWith("disk/1.") || rawName.startsWith("DISK/1."))) {
+    if (rawName.length() >= 7 && (rawName.startsWith("disk/0.") || rawName.startsWith("DISK/0.") ||
+                                  rawName.startsWith("disk/1.") || rawName.startsWith("DISK/1."))) {
       rawName = rawName.substring(7);
     } else if (rawName.length() >= 2 && isDigit(rawName[0]) && rawName[1] == ':') {
       rawName = rawName.substring(2);
@@ -211,6 +224,7 @@ struct Commodore2031 {
     int commaIdx = rawName.indexOf(',');
     if (commaIdx >= 0) rawName = rawName.substring(0, commaIdx);
     rawName.trim();
+
     String targetUpper = rawName;
     targetUpper.toUpperCase();
     if (targetUpper.endsWith(".PRG") || targetUpper.endsWith(".SEQ") || targetUpper.endsWith(".USR")) {
@@ -224,6 +238,7 @@ struct Commodore2031 {
     uint8_t sec[256];
     uint8_t dirT = 18, dirS = 1;
     int guard = 0;
+
     while (dirT != 0 && guard++ < 32) {
       int32_t off = d64SectorOffset(dirT, dirS);
       if (off < 0) break;
@@ -245,6 +260,7 @@ struct Commodore2031 {
           fname[flen++] = (char)ch;
         }
         fname[flen] = '\0';
+
         String cand = String(fname);
         cand.toUpperCase();
         bool match = hasWild ? cbmWildcardMatch(targetUpper, cand) : (cand == targetUpper);
@@ -287,7 +303,6 @@ struct Commodore2031 {
     return false;
   }
 
-  // Write prgMemBuf into the mounted .D64 image (supports @0: overwrite)
   bool d64WritePrg(String rawName, const uint8_t* data, size_t len) {
     bool overwrite = false;
     rawName.trim();
@@ -301,6 +316,7 @@ struct Commodore2031 {
     int commaIdx = rawName.indexOf(',');
     if (commaIdx >= 0) rawName = rawName.substring(0, commaIdx);
     rawName.trim();
+
     String targetUpper = rawName;
     targetUpper.toUpperCase();
     if (targetUpper.endsWith(".PRG")) targetUpper = targetUpper.substring(0, targetUpper.length() - 4);
@@ -342,12 +358,14 @@ struct Commodore2031 {
     uint16_t blocksNeeded = (len + 253) / 254;
     if (blocksNeeded == 0) blocksNeeded = 1;
     uint8_t trkList[680], secList[680];
+
     for (uint16_t b = 0; b < blocksNeeded; b++) {
       if (!allocSector(trkList[b], secList[b])) {
         img.close();
         return false;
       }
     }
+
     size_t pos = 0;
     for (uint16_t b = 0; b < blocksNeeded; b++) {
       uint8_t dSec[256];
@@ -366,6 +384,7 @@ struct Commodore2031 {
       img.seek(d64SectorOffset(trkList[b], secList[b]));
       img.write(dSec, 256);
     }
+
     uint8_t dirT = 18, dirS = 1;
     bool entryWritten = false;
     while (dirT != 0 && !entryWritten) {
@@ -373,6 +392,7 @@ struct Commodore2031 {
       uint8_t dSec[256];
       img.seek(dOff);
       img.read(dSec, 256);
+
       for (int e = 0; e < 8; e++) {
         uint8_t* ent = &dSec[e * 32];
         if ((ent[2] & 0x07) == 0) {
@@ -390,6 +410,7 @@ struct Commodore2031 {
           break;
         }
       }
+
       if (!entryWritten) {
         if (dSec[0] == 0) {
           int off18 = 4 + 17 * 4;
@@ -408,6 +429,7 @@ struct Commodore2031 {
           dSec[1] = newS;
           img.seek(dOff);
           img.write(dSec, 256);
+
           uint8_t blankDir[256];
           memset(blankDir, 0, 256);
           blankDir[1] = 0xFF;
@@ -421,6 +443,7 @@ struct Commodore2031 {
         }
       }
     }
+
     img.seek(d64SectorOffset(18, 0));
     img.write(bam, 256);
     img.flush();
@@ -432,24 +455,29 @@ struct Commodore2031 {
     if (patternUpper.endsWith(".PRG")) patternUpper = patternUpper.substring(0, patternUpper.length() - 4);
     File img = LittleFS.open(activeDrive, "r+");
     if (!img) return 0;
+
     uint8_t bam[256];
     img.seek(d64SectorOffset(18, 0));
     if (img.read(bam, 256) != 256) {
       img.close();
       return 0;
     }
+
     int scratched = 0;
     uint8_t dirT = 18, dirS = 1;
     int guard = 0;
+
     while (dirT != 0 && guard++ < 32) {
       int32_t dOff = d64SectorOffset(dirT, dirS);
       uint8_t dSec[256];
       img.seek(dOff);
       if (img.read(dSec, 256) != 256) break;
+
       bool dirModified = false;
       for (int e = 0; e < 8; e++) {
         uint8_t* ent = &dSec[e * 32];
         if ((ent[2] & 0x07) == 0) continue;
+
         char fname[17];
         int flen = 0;
         for (int i = 0; i < 16; i++) {
@@ -457,6 +485,7 @@ struct Commodore2031 {
           fname[flen++] = (char)ent[5 + i];
         }
         fname[flen] = '\0';
+
         String cand = String(fname);
         cand.toUpperCase();
         if (cbmWildcardMatch(patternUpper, cand)) {
@@ -484,6 +513,7 @@ struct Commodore2031 {
           scratched++;
         }
       }
+
       if (dirModified) {
         img.seek(dOff);
         img.write(dSec, 256);
@@ -491,6 +521,7 @@ struct Commodore2031 {
       dirT = dSec[0];
       dirS = dSec[1];
     }
+
     if (scratched > 0) {
       img.seek(d64SectorOffset(18, 0));
       img.write(bam, 256);
@@ -499,6 +530,62 @@ struct Commodore2031 {
     img.close();
     return scratched;
   }
+
+  bool d64RenamePrg(String oldUpper, String newUpper) {
+    if (oldUpper.endsWith(".PRG")) oldUpper = oldUpper.substring(0, oldUpper.length() - 4);
+    if (newUpper.endsWith(".PRG")) newUpper = newUpper.substring(0, newUpper.length() - 4);
+    oldUpper.trim();
+    newUpper.trim();
+    if (oldUpper.length() == 0 || newUpper.length() == 0 || oldUpper == newUpper) return false;
+
+    File img = LittleFS.open(activeDrive, "r+");
+    if (!img) return false;
+
+    uint8_t dirT = 18, dirS = 1;
+    int guard = 0;
+    while (dirT != 0 && guard++ < 32) {
+      int32_t dOff = d64SectorOffset(dirT, dirS);
+      if (dOff < 0) break;
+      uint8_t dSec[256];
+      img.seek(dOff);
+      if (img.read(dSec, 256) != 256) break;
+
+      for (int e = 0; e < 8; e++) {
+        uint8_t* ent = &dSec[e * 32];
+        if ((ent[2] & 0x07) == 0) continue;
+
+        char fname[17];
+        int flen = 0;
+        for (int i = 0; i < 16; i++) {
+          if (ent[5 + i] == 0xA0 || ent[5 + i] == 0x00) break;
+          fname[flen++] = (char)ent[5 + i];
+        }
+        fname[flen] = '\0';
+
+        String cand = String(fname);
+        cand.toUpperCase();
+        if (cand == oldUpper) {
+          memset(&ent[5], 0xA0, 16);
+          for (size_t i = 0; i < newUpper.length() && i < 16; i++) {
+            ent[5 + i] = newUpper[i];
+          }
+          img.seek(dOff);
+          img.write(dSec, 256);
+          img.flush();
+          img.close();
+          return true;
+        }
+      }
+      dirT = dSec[0];
+      dirS = dSec[1];
+    }
+    img.close();
+    return false;
+  }
+
+  // ==========================================================================
+  //  ---- DIRECTORY BUILDER, PATH RESOLVER & CBM DOS COMMANDS ----
+  // ==========================================================================
 
   void buildDirectory(String dirSpec = "$") {
     dirSpec.trim();
@@ -509,11 +596,15 @@ struct Commodore2031 {
     int commaIdx = dirSpec.indexOf(',');
     if (commaIdx >= 0) dirSpec = dirSpec.substring(0, commaIdx);
     dirSpec.trim();
+
     String filterUpper = dirSpec;
     filterUpper.toUpperCase();
     bool hasFilter = (filterUpper.length() > 0);
     String filterBase = filterUpper;
-    if (filterBase.endsWith(".PRG")) filterBase = filterBase.substring(0, filterBase.length() - 4);
+    if (filterBase.endsWith(".PRG") || filterBase.endsWith(".TAP")) {
+      filterBase = filterBase.substring(0, filterBase.length() - 4);
+    }
+
     size_t p = 0;
     auto pushByte = [&](uint8_t b) {
       if (p < sizeof(dirBuf)) dirBuf[p++] = b;
@@ -526,15 +617,19 @@ struct Commodore2031 {
       dirBuf[off] = addr & 0xFF;
       dirBuf[off + 1] = addr >> 8;
     };
+
     const uint16_t baseAddr = 0x0401;
     pushWord(baseAddr);
+
     char hdrLabel[17];
     memset(hdrLabel, ' ', 16);
     hdrLabel[16] = '\0';
+
     uint32_t fsFree = (LittleFS.totalBytes() > LittleFS.usedBytes())
                         ? ((LittleFS.totalBytes() - LittleFS.usedBytes()) / 254UL)
                         : 0;
     uint16_t freeBlocks = (fsFree > 65535UL) ? 65535 : (uint16_t)fsFree;
+
     if (isD64Mounted()) {
       File img = LittleFS.open(activeDrive, "r");
       if (img) {
@@ -560,6 +655,7 @@ struct Commodore2031 {
       if (lbl.length() == 0) lbl = "CBM 2031 FLASH";
       for (size_t i = 0; i < lbl.length() && i < 16; i++) hdrLabel[i] = lbl[i];
     }
+
     size_t linkPos = p;
     pushWord(0x0000);
     pushWord(0);
@@ -577,6 +673,7 @@ struct Commodore2031 {
     pushByte(0x92);
     pushByte(0x00);
     patchLink(linkPos, baseAddr + (p - 2));
+
     auto addEntryLine = [&](uint16_t blocks, const String& name, const char* typeStr) {
       linkPos = p;
       pushWord(0x0000);
@@ -600,6 +697,7 @@ struct Commodore2031 {
       pushByte(0x00);
       patchLink(linkPos, baseAddr + (p - 2));
     };
+
     if (isD64Mounted()) {
       File img = LittleFS.open(activeDrive, "r");
       if (img) {
@@ -613,6 +711,7 @@ struct Commodore2031 {
           if (img.read(sec, 256) != 256) break;
           dirT = sec[0];
           dirS = sec[1];
+
           for (int e = 0; e < 8; e++) {
             uint8_t* ent = &sec[e * 32];
             uint8_t ft = ent[2] & 0x07;
@@ -628,9 +727,7 @@ struct Commodore2031 {
             cand.toUpperCase();
             if (!hasFilter || cbmWildcardMatch(filterBase, cand)) {
               uint16_t blks = ent[30] | (ent[31] << 8);
-              const char* tStr = (ft == 2) ? "PRG" : (ft == 1) ? "SEQ"
-                                                   : (ft == 3) ? "USR"
-                                                               : "REL";
+              const char* tStr = (ft == 2) ? "PRG" : (ft == 1) ? "SEQ" : (ft == 3) ? "USR" : "REL";
               addEntryLine(blks, cand, tStr);
             }
           }
@@ -647,6 +744,7 @@ struct Commodore2031 {
           if (slashIdx >= 0) rawFname = rawFname.substring(slashIdx + 1);
           String upperFname = rawFname;
           upperFname.toUpperCase();
+
           if (f.isDirectory()) {
             if (!hasFilter || cbmWildcardMatch(filterBase, upperFname)) {
               addEntryLine(0, upperFname, "DIR");
@@ -654,11 +752,16 @@ struct Commodore2031 {
           } else {
             String baseFname = upperFname;
             bool isD64 = baseFname.endsWith(".D64");
-            if (baseFname.endsWith(".PRG")) baseFname = baseFname.substring(0, baseFname.length() - 4);
+            bool isTap = baseFname.endsWith(".TAP");
+            if (baseFname.endsWith(".PRG") || isTap) {
+              baseFname = baseFname.substring(0, baseFname.length() - 4);
+            }
             if (!hasFilter || cbmWildcardMatch(filterBase, baseFname) || cbmWildcardMatch(filterUpper, upperFname)) {
-              uint16_t blocks = (f.size() + 253) / 254;
+              size_t estSize = isTap ? (f.size() / 18) : f.size();
+              uint16_t blocks = (estSize + 253) / 254;
               if (blocks == 0) blocks = 1;
-              addEntryLine(blocks, isD64 ? upperFname : baseFname, isD64 ? "D64" : "PRG");
+              const char* typeStr = isD64 ? "D64" : (isTap ? "TAP" : "PRG");
+              addEntryLine(blocks, isD64 ? upperFname : baseFname, typeStr);
             }
           }
           f = root.openNextFile();
@@ -666,6 +769,7 @@ struct Commodore2031 {
         root.close();
       }
     }
+
     linkPos = p;
     pushWord(0x0000);
     pushWord(freeBlocks);
@@ -675,6 +779,7 @@ struct Commodore2031 {
     pushByte(0x00);
     patchLink(linkPos, baseAddr + (p - 2));
     pushWord(0x0000);
+
     dirLen = p;
     dirPos = 0;
     isDir = true;
@@ -698,7 +803,8 @@ struct Commodore2031 {
   String resolvePath(String rawName) {
     rawName.trim();
     if (rawName.startsWith("@")) rawName = rawName.substring(1);
-    if (rawName.length() >= 7 && (rawName.startsWith("disk/0.") || rawName.startsWith("DISK/0.") || rawName.startsWith("disk/1.") || rawName.startsWith("DISK/1."))) {
+    if (rawName.length() >= 7 && (rawName.startsWith("disk/0.") || rawName.startsWith("DISK/0.") ||
+                                  rawName.startsWith("disk/1.") || rawName.startsWith("DISK/1."))) {
       rawName = rawName.substring(7);
     } else if (rawName.length() >= 2 && isDigit(rawName[0]) && rawName[1] == ':') {
       rawName = rawName.substring(2);
@@ -706,11 +812,15 @@ struct Commodore2031 {
     int commaIdx = rawName.indexOf(',');
     if (commaIdx >= 0) rawName = rawName.substring(0, commaIdx);
     rawName.trim();
+
     String targetUpper = rawName;
     targetUpper.toUpperCase();
     bool hasWildcard = (targetUpper.indexOf('*') >= 0 || targetUpper.indexOf('?') >= 0);
     String targetBase = targetUpper;
-    if (targetBase.endsWith(".PRG")) targetBase = targetBase.substring(0, targetBase.length() - 4);
+    if (targetBase.endsWith(".PRG") || targetBase.endsWith(".TAP")) {
+      targetBase = targetBase.substring(0, targetBase.length() - 4);
+    }
+
     String baseDir = isD64Mounted() ? "/prg" : activeDrive;
     File root = LittleFS.open(baseDir);
     if (root && root.isDirectory()) {
@@ -723,7 +833,9 @@ struct Commodore2031 {
           String existingUpper = existing;
           existingUpper.toUpperCase();
           String existingBase = existingUpper;
-          if (existingBase.endsWith(".PRG")) existingBase = existingBase.substring(0, existingBase.length() - 4);
+          if (existingBase.endsWith(".PRG") || existingBase.endsWith(".TAP")) {
+            existingBase = existingBase.substring(0, existingBase.length() - 4);
+          }
           bool matched = hasWildcard
                            ? (cbmWildcardMatch(targetBase, existingBase) || cbmWildcardMatch(targetUpper, existingUpper))
                            : (existingBase == targetBase || existingUpper == targetUpper);
@@ -737,13 +849,18 @@ struct Commodore2031 {
       }
       root.close();
     }
-    if (!rawName.endsWith(".prg") && !rawName.endsWith(".PRG")) rawName += ".prg";
+
+    if (!rawName.endsWith(".prg") && !rawName.endsWith(".PRG") &&
+        !rawName.endsWith(".tap") && !rawName.endsWith(".TAP")) {
+      rawName += ".prg";
+    }
     return baseDir + "/" + rawName;
   }
 
   void executeDosCommand(String cmd) {
     cmd.trim();
     if (cmd.length() == 0) return;
+
     if (cmd.startsWith("I")) {
       if (activeFile) activeFile.close();
       if (d64StreamImg) d64StreamImg.close();
@@ -758,8 +875,10 @@ struct Commodore2031 {
       int commaIdx = target.indexOf(',');
       if (commaIdx >= 0) target = target.substring(0, commaIdx);
       target.trim();
+
       String targetUpper = target;
       targetUpper.toUpperCase();
+
       if (isD64Mounted()) {
         int scratched = d64ScratchPrg(targetUpper);
         if (scratched > 0) {
@@ -771,6 +890,7 @@ struct Commodore2031 {
         }
         return;
       }
+
       bool hasWildcard = (targetUpper.indexOf('*') >= 0 || targetUpper.indexOf('?') >= 0);
       if (!hasWildcard) {
         String path = resolvePath(target);
@@ -781,6 +901,7 @@ struct Commodore2031 {
         if (targetBase.endsWith(".PRG")) targetBase = targetBase.substring(0, targetBase.length() - 4);
         String toDelete[64];
         int delCount = 0;
+
         File root = LittleFS.open(activeDrive);
         if (root && root.isDirectory()) {
           File f = root.openNextFile();
@@ -801,9 +922,11 @@ struct Commodore2031 {
           }
           root.close();
         }
+
         int scratched = 0;
-        for (int i = 0; i < delCount; i++)
+        for (int i = 0; i < delCount; i++) {
           if (LittleFS.remove(toDelete[i])) scratched++;
+        }
         if (scratched > 0) {
           char statBuf[32];
           snprintf(statBuf, sizeof(statBuf), "01,FILES SCRATCHED,%02d,00", scratched);
@@ -874,26 +997,31 @@ struct Commodore2031 {
     }
   }
 
+  // ==========================================================================
+  //  ---- CHANNEL OPEN & IEEE-488 BUS HANDSHAKE STATE MACHINE ----
+  // ==========================================================================
+
   void openChannel() {
     cmdBuf[cmdLen] = '\0';
     String name = String(cmdBuf);
     cmdBuf[0] = '\0';
     cmdLen = 0;
     talkByteCount = 0;
+
     uint8_t ch = secAddr & 0x0F;
     if (ch == 15) {
       executeDosCommand(name);
       return;
     }
-    if (name.length() == 0) {
-      return;
-    }
+    if (name.length() == 0) return;
+
     if (activeFile) activeFile.close();
     if (d64StreamImg) d64StreamImg.close();
     isDir = false;
     isMemPrg = false;
     isMemWrite = false;
     isD64Stream = false;
+
     bool isWrite = (ch == 1 || name.indexOf(",W") >= 0);
     if (!isWrite) {
       if (name.startsWith("$")) {
@@ -909,15 +1037,31 @@ struct Commodore2031 {
         }
       } else {
         String path = resolvePath(name);
-        activeFile = LittleFS.open(path, "r");
-        if (activeFile) {
-          Serial.printf("\r\n[2031 OPEN FS] '%s' -> '%s' (%u bytes)\r\n",
-                        name.c_str(), path.c_str(), (unsigned)activeFile.size());
-          setStatus("00, OK,00,00");
+        String upperPath = path;
+        upperPath.toUpperCase();
+        if (upperPath.endsWith(".TAP")) {
+          if (ensurePrgBuf() && decodeTapFileToPrg(path, prgMemBuf, PRG_BUF_SIZE, prgMemLen)) {
+            prgMemPos = 0;
+            isMemPrg = true;
+            Serial.printf("\r\n[2031 OPEN TAP->PSRAM] '%s' -> '%s' (%u bytes)\r\n",
+                          name.c_str(), path.c_str(), (unsigned)prgMemLen);
+            setStatus("00, OK,00,00");
+          } else {
+            Serial.printf("\r\n[2031 OPEN TAP FAIL] '%s' -> '%s'\r\n",
+                          name.c_str(), path.c_str());
+            setStatus("62, FILE NOT FOUND,00,00");
+          }
         } else {
-          Serial.printf("\r\n[2031 OPEN FS FAIL] '%s' -> '%s'\r\n",
-                        name.c_str(), path.c_str());
-          setStatus("62, FILE NOT FOUND,00,00");
+          activeFile = LittleFS.open(path, "r");
+          if (activeFile) {
+            Serial.printf("\r\n[2031 OPEN FS] '%s' -> '%s' (%u bytes)\r\n",
+                          name.c_str(), path.c_str(), (unsigned)activeFile.size());
+            setStatus("00, OK,00,00");
+          } else {
+            Serial.printf("\r\n[2031 OPEN FS FAIL] '%s' -> '%s'\r\n",
+                          name.c_str(), path.c_str());
+            setStatus("62, FILE NOT FOUND,00,00");
+          }
         }
       }
     } else {
@@ -939,7 +1083,6 @@ struct Commodore2031 {
     }
   }
 
-  // Level-driven IEEE-488 Bus Handshake Evaluation
   void updateBus(bool petATN, bool petDAV, bool petNRFD, bool petNDAC, uint8_t petData) {
     if (petATN) {
       byteReady = false;
@@ -994,16 +1137,14 @@ struct Commodore2031 {
               } else if ((petData & 0xF0) == 0xF0 || (petData & 0x0F) == 15) {
                 cmdBuf[0] = '\0';
                 cmdLen = 0;
-              } else if ((petData & 0xF0) == 0xE0) {
-                if ((petData & 0x0F) != 15) {
-                  if (activeFile) activeFile.close();
-                  if (d64StreamImg) d64StreamImg.close();
-                  isDir = false;
-                  isMemPrg = false;
-                  isMemWrite = false;
-                  isD64Stream = false;
-                  dirLen = 0;
-                }
+              } else if ((petData & 0xF0) == 0xE0 && (petData & 0x0F) != 15) {
+                if (activeFile) activeFile.close();
+                if (d64StreamImg) d64StreamImg.close();
+                isDir = false;
+                isMemPrg = false;
+                isMemWrite = false;
+                isD64Stream = false;
+                dirLen = 0;
               }
               ndacIn = true;
               nrfdIn = true;
@@ -1054,14 +1195,10 @@ struct Commodore2031 {
       } else if (talkState == 2) {
         if (!petNDAC) {
           talkState = 0;
-          if (!petNRFD) {
-            latchNextTalkByte();
-          }
+          if (!petNRFD) latchNextTalkByte();
         }
-      } else {
-        if (!petNRFD && !petNDAC) {
-          latchNextTalkByte();
-        }
+      } else if (!petNRFD && !petNDAC) {
+        latchNextTalkByte();
       }
       return;
     }
@@ -1074,8 +1211,6 @@ struct Commodore2031 {
     ndacIn = true;
     nrfdIn = true;
   }
-
-  // Called ONLY when the CPU actually reads $E820 while DAV is asserted
   void confirmByteRead() {
     if (!talking || busDevice != deviceNum || !byteReady) return;
 
@@ -1084,9 +1219,7 @@ struct Commodore2031 {
         statusPos++;
         if (statusPos >= statusMsg.length()) {
           statusPos = 0;
-          if (hasError) {
-            setStatus("00, OK,00,00");
-          }
+          if (hasError) setStatus("00, OK,00,00");
         }
       }
     } else if (isDir) {
@@ -1098,13 +1231,7 @@ struct Commodore2031 {
     } else if (activeFile && activeFile.available()) {
       activeFile.read();
     }
-
-    if ((secAddr & 0x0F) != 15) {
-      if (talkByteCount < 16 || latchedIsLast) {
-        if (talkByteCount == 15 || latchedIsLast) Serial.println();
-      }
-      talkByteCount++;
-    }
+    if ((secAddr & 0x0F) != 15) talkByteCount++;
   }
 
   void latchNextTalkByte() {
@@ -1146,9 +1273,7 @@ struct Commodore2031 {
       if (d64SecPos < d64SecEnd) {
         b = d64SecBuf[d64SecPos];
         hasByte = true;
-        if (d64SecPos + 1 >= d64SecEnd && d64CurT == 0) {
-          isLast = true;
-        }
+        if (d64SecPos + 1 >= d64SecEnd && d64CurT == 0) isLast = true;
       }
     } else if (isMemPrg) {
       if (prgMemPos < prgMemLen) {
@@ -1181,5 +1306,4 @@ struct Commodore2031 {
       talkState = 0;
     }
   }
-
 };

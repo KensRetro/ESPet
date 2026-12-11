@@ -1,70 +1,48 @@
 /*
  * ============================================================================
- *  SUPERMON INTERACTIVE SERIAL MONITOR (115200 BAUD, ALWAYS AVAILABLE)
+ *  SUPERMON INTERACTIVE monOut. MONITOR (115200 BAUD, ALWAYS AVAILABLE)
  * ============================================================================
- *  - Runs live over USB/UART Serial (115200-8-N-1) without halting emulation.
- *  - Automatically targets the active CPU (MOS 6502 or Motorola 6809) and reads
- *    or writes through the live PET/SuperPET memory & I/O bus (pet_read/write).
+ *  - Runs live over USB/UART monOut. (115200-8-N-1) without halting emulation.
+ *  - Targets the active CPU (MOS 6502 or Motorola 6809) and accesses the live
+ *    PET/SuperPET memory & I/O bus (pet_read / pet_write).
  *  - All addresses and values are hexadecimal ($ or 0x prefix is optional).
  *
- *  1. CPU EXECUTION & CONTROL
- *  --------------------------
- *    P                 : Toggle CPU Pause / Resume (only command that pauses)
+ *  1. CPU EXECUTION, BREAKPOINTS & BANKING
+ *  ---------------------------------------
+ *    P                 : Toggle CPU Pause / Resume
  *    S                 : Single-step 1 instruction (must be paused with P first)
  *    G [addr]          : Go / Resume execution (optionally set PC to addr)
- *    I                 : Inspect hardware state (active CPU, SuperPET $EFFC/
- *                        $EFFE bank & control regs, 6702 dongle, IEEE-488 #8)
+ *    B [addr] | BC     : Toggle breakpoint at addr, list BPs, or Clear all
+ *    K [bank] [RW|WP]  : Switch RAM bank (SuperPET 0-F | 8096 0-3/OFF)
+ *    I                 : Inspect hardware state (CPU, $EFFC/$EFFE, 6702, #8)
  *    ? or HELP         : Display quick command summary
  *
  *  2. REGISTER INSPECTION & EDITING
  *  --------------------------------
  *    R                 : Display active CPU registers and status flags
- *                          6502 : PC  SR AC XR YR SP  [NV-BDIZC]
- *                          6809 : PC  CC  A  B DP    X    Y    U    S  [EFHINZVC]
  *    ; <vals...>       : Edit registers positionally (matches R output order)
- *                          6502 Example : ; 0401 24 00 10 20 FD
- *                          6809 Example : ; C000 50 01 02 00 1000 2000 3000 0400
  *    ; REG=VAL [...]   : Edit one or more registers by name
- *                          6502 Names   : PC, SR (or P), AC (or A), XR (or X),
- *                                         YR (or Y), SP (or S)
- *                          6809 Names   : PC, CC (or SR), A, B, D, DP, X, Y, U, S
- *                          Example      : ; PC=C000 A=41 X=9000
  *
- *  3. MEMORY EXAMINATION & MODIFICATION
- *  ------------------------------------
- *    M [start] [end]   : Hex + ASCII memory dump (defaults to 128 bytes from
- *                        last address if end or both arguments are omitted)
- *                          Example      : M 0400 047F
- *    : addr b0 b1 ...  : Write space- or comma-separated hex bytes to memory
- *                          Example      : : 0400 A9 41 8D 00 80 60
- *    F start end byte  : Fill inclusive address range [start..end] with byte
- *                          Example      : F 8000 83E7 20
+ *  3. MEMORY EXAMINATION, MODIFICATION & DISK I/O
+ *  ----------------------------------------------
+ *    M [start] [end]   : Hex + ASCII memory dump (defaults to 128 bytes)
+ *    : addr b0 b1 ...  : Write hex bytes to memory
+ *    F start end byte  : Fill inclusive range [start..end] with byte
  *    T start end dest  : Transfer (copy) block [start..end] to dest (overlap-safe)
- *                          Example      : T 0400 04FF 1000
  *    C start end dest  : Compare block [start..end] against dest, listing diffs
- *                          Example      : C 0400 04FF 1000
  *    H start end b0... : Hunt (search) for byte sequence in [start..end]
- *                          Example      : H A000 FFFF 4C 00 E0
+ *    L "name" [ad] [sk]: Load file (PRG header, or raw at ad skipping sk)
+ *    W "name" st en[RW]: Save memory range [st..en] to active drive
  *
  *  4. NATIVE DISASSEMBLER & SINGLE-LINE ASSEMBLER
  *  ----------------------------------------------
  *    D [start] [end]   : Disassemble in active CPU's native assembly language
  *                          D65 [start] [end] : Force 6502 disassembly
  *                          D68 [start] [end] : Force 6809 disassembly
- *                          Example           : D F000 F030
  *    A addr mnemonic   : Assemble 1 instruction in active CPU's native syntax
- *                        and print the next address for rapid line-by-line entry
- *                          6502 Examples:
- *                            A 033C LDA #$41
- *                            A 033E STA $8000
- *                            A 0341 BNE $033C
- *                          6809 Examples:
- *                            A 1000 LDD #$1234
- *                            A 1003 STD ,X++
- *                            A 1005 PSHS D,X,Y,PC
- *                            A 1007 LBRA $1020
  * ============================================================================
  */
+
 
 
 #pragma once
@@ -77,10 +55,12 @@ extern CPU6502 cpu;
 extern CPU6809 cpu6809;
 extern volatile bool emuPaused;
 extern volatile bool screenDirty;
+extern void beginSafeFlashOp();
+extern void endSafeFlashOp();
 
 // Forward declarations for 6809 disassembler & assembler (in Part 2)
-uint16_t disasm6809(uint16_t pc, char* outBuf, size_t outLen);
-int asm6809(uint16_t pc, const String& inst, uint8_t* outBytes);
+inline uint16_t disasm6809(uint16_t pc, char* outBuf, size_t outLen);
+inline int asm6809(uint16_t pc, const String& inst, uint8_t* outBytes);
 
 // ============================================================================
 //  EXECUTION BREAKPOINTS (Checked by cpuTask on Core 0)
@@ -115,9 +95,79 @@ static const Op65 tbl65[256] = {
   { "BRK", IMP }, { "ORA", IZX }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "ORA", ZP }, { "ASL", ZP }, { "???", IMP }, { "PHP", IMP }, { "ORA", IMM }, { "ASL", ACC }, { "???", IMP }, { "???", IMP }, { "ORA", ABS }, { "ASL", ABS }, { "???", IMP }, { "BPL", REL }, { "ORA", IZY }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "ORA", ZPX }, { "ASL", ZPX }, { "???", IMP }, { "CLC", IMP }, { "ORA", ABY }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "ORA", ABX }, { "ASL", ABX }, { "???", IMP }, { "JSR", ABS }, { "AND", IZX }, { "???", IMP }, { "???", IMP }, { "BIT", ZP }, { "AND", ZP }, { "ROL", ZP }, { "???", IMP }, { "PLP", IMP }, { "AND", IMM }, { "ROL", ACC }, { "???", IMP }, { "BIT", ABS }, { "AND", ABS }, { "ROL", ABS }, { "???", IMP }, { "BMI", REL }, { "AND", IZY }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "AND", ZPX }, { "ROL", ZPX }, { "???", IMP }, { "SEC", IMP }, { "AND", ABY }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "AND", ABX }, { "ROL", ABX }, { "???", IMP }, { "RTI", IMP }, { "EOR", IZX }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "EOR", ZP }, { "LSR", ZP }, { "???", IMP }, { "PHA", IMP }, { "EOR", IMM }, { "LSR", ACC }, { "???", IMP }, { "JMP", ABS }, { "EOR", ABS }, { "LSR", ABS }, { "???", IMP }, { "BVC", REL }, { "EOR", IZY }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "EOR", ZPX }, { "LSR", ZPX }, { "???", IMP }, { "CLI", IMP }, { "EOR", ABY }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "EOR", ABX }, { "LSR", ABX }, { "???", IMP }, { "RTS", IMP }, { "ADC", IZX }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "ADC", ZP }, { "ROR", ZP }, { "???", IMP }, { "PLA", IMP }, { "ADC", IMM }, { "ROR", ACC }, { "???", IMP }, { "JMP", IND }, { "ADC", ABS }, { "ROR", ABS }, { "???", IMP }, { "BVS", REL }, { "ADC", IZY }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "ADC", ZPX }, { "ROR", ZPX }, { "???", IMP }, { "SEI", IMP }, { "ADC", ABY }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "ADC", ABX }, { "ROR", ABX }, { "???", IMP }, { "???", IMP }, { "STA", IZX }, { "???", IMP }, { "???", IMP }, { "STY", ZP }, { "STA", ZP }, { "STX", ZP }, { "???", IMP }, { "DEY", IMP }, { "???", IMP }, { "TXA", IMP }, { "???", IMP }, { "STY", ABS }, { "STA", ABS }, { "STX", ABS }, { "???", IMP }, { "BCC", REL }, { "STA", IZY }, { "???", IMP }, { "???", IMP }, { "STY", ZPX }, { "STA", ZPX }, { "STX", ZPY }, { "???", IMP }, { "TYA", IMP }, { "STA", ABY }, { "TXS", IMP }, { "???", IMP }, { "???", IMP }, { "STA", ABX }, { "???", IMP }, { "???", IMP }, { "LDY", IMM }, { "LDA", IZX }, { "LDX", IMM }, { "???", IMP }, { "LDY", ZP }, { "LDA", ZP }, { "LDX", ZP }, { "???", IMP }, { "TAY", IMP }, { "LDA", IMM }, { "TAX", IMP }, { "???", IMP }, { "LDY", ABS }, { "LDA", ABS }, { "LDX", ABS }, { "???", IMP }, { "BCS", REL }, { "LDA", IZY }, { "???", IMP }, { "???", IMP }, { "LDY", ZPX }, { "LDA", ZPX }, { "LDX", ZPY }, { "???", IMP }, { "CLV", IMP }, { "LDA", ABY }, { "TSX", IMP }, { "???", IMP }, { "LDY", ABX }, { "LDA", ABX }, { "LDX", ABY }, { "???", IMP }, { "CPY", IMM }, { "CMP", IZX }, { "???", IMP }, { "???", IMP }, { "CPY", ZP }, { "CMP", ZP }, { "DEC", ZP }, { "???", IMP }, { "INY", IMP }, { "CMP", IMM }, { "DEX", IMP }, { "???", IMP }, { "CPY", ABS }, { "CMP", ABS }, { "DEC", ABS }, { "???", IMP }, { "BNE", REL }, { "CMP", IZY }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "CMP", ZPX }, { "DEC", ZPX }, { "???", IMP }, { "CLD", IMP }, { "CMP", ABY }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "CMP", ABX }, { "DEC", ABX }, { "???", IMP }, { "CPX", IMM }, { "SBC", IZX }, { "???", IMP }, { "???", IMP }, { "CPX", ZP }, { "SBC", ZP }, { "INC", ZP }, { "???", IMP }, { "INX", IMP }, { "SBC", IMM }, { "NOP", IMP }, { "???", IMP }, { "CPX", ABS }, { "SBC", ABS }, { "INC", ABS }, { "???", IMP }, { "BEQ", REL }, { "SBC", IZY }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "SBC", ZPX }, { "INC", ZPX }, { "???", IMP }, { "SED", IMP }, { "SBC", ABY }, { "???", IMP }, { "???", IMP }, { "???", IMP }, { "SBC", ABX }, { "INC", ABX }, { "???", IMP }
 };
 
+// ============================================================================
+//  DUAL-OUTPUT STREAM (Echoes to USB monOut. + Captures for Web Supermon)
+// ============================================================================
+struct MonStream : public Print {
+  bool capture = false;
+  String webBuf = "";
+
+  size_t write(uint8_t c) override {
+    Serial.write(c);
+    if (capture && c != '\r' && webBuf.length() < 8192) {
+      webBuf += (char)c;
+    }
+    return 1;
+  }
+
+  size_t write(const uint8_t* buffer, size_t size) override {
+    Serial.write(buffer, size);
+    if (capture && buffer) {
+      for (size_t i = 0; i < size && webBuf.length() < 8192; i++) {
+        char c = (char)buffer[i];
+        if (c != '\r') webBuf += c;
+      }
+    }
+    return size;
+  }
+
+  void beginCapture() {
+    webBuf = "";
+    capture = true;
+  }
+
+  String endCapture() {
+    capture = false;
+    String out = webBuf;
+    webBuf = "";
+    while (out.startsWith("\n") || out.startsWith("\r")) out.remove(0, 1);
+    while (out.endsWith("\n") || out.endsWith("\r")) out.remove(out.length() - 1);
+    return out;
+  }
+} monOut;
+
 struct Supermon {
+  static constexpr int HIST_SIZE = 16;
   String lineBuf = "";
   uint16_t lastAddr = 0x0401;
+  String cmdHist[HIST_SIZE];
+  int histCount = 0;
+  int histPos = -1;
+  uint8_t escState = 0;
+
+  void addHistory(const String& cmd) {
+    if (cmd.length() == 0) return;
+    if (histCount > 0 && cmdHist[0] == cmd) {
+      histPos = -1;
+      return;
+    }
+    int limit = (histCount < HIST_SIZE) ? histCount : (HIST_SIZE - 1);
+    for (int i = limit; i > 0; i--) {
+      cmdHist[i] = cmdHist[i - 1];
+    }
+    cmdHist[0] = cmd;
+    if (histCount < HIST_SIZE) histCount++;
+    histPos = -1;
+  }
+
+  void replaceInputLine(const String& newText) {
+    while (lineBuf.length() > 0) {
+      lineBuf.remove(lineBuf.length() - 1);
+      Serial.print("\b \b");
+    }
+    lineBuf = newText;
+    Serial.print(lineBuf);
+  }
 
   static int hexVal(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -156,32 +206,32 @@ struct Supermon {
   }
 
   void printPrompt() {
-    Serial.printf("\r\n[%s|%s] . ",
+    monOut.printf("\r\n[%s|%s] . ",
                   cpu6809Active ? "6809" : "6502",
                   emuPaused ? "PAUSED" : "RUN");
   }
 
   void printHelp() {
-    Serial.println("\r\n--- SUPERMON COMMANDS ---");
-    Serial.println("  R                 : Show CPU registers");
-    Serial.println("  ; <vals...>       : Edit regs (; PC SR AC XR YR SP | ; PC CC A B DP X Y U S)");
-    Serial.println("  ; REG=VAL         : Edit single reg (e.g. ; PC=C000 A=41 X=1000)");
-    Serial.println("  M [start] [end]   : Memory hex/ASCII dump");
-    Serial.println("  : addr b0 b1 ...  : Write hex bytes to memory");
-    Serial.println("  D [start] [end]   : Disassemble (native 6502 / 6809)");
-    Serial.println("  A addr mnemonic   : Assemble instruction (native 6502 / 6809)");
-    Serial.println("  F start end byte  : Fill memory range");
-    Serial.println("  T start end dest  : Transfer (copy) memory range");
-    Serial.println("  C start end dest  : Compare memory ranges");
-    Serial.println("  H start end bytes : Hunt (search) for byte sequence");
-    Serial.println("  L \"name\" [ad] [sk]: Load file (PRG header, or raw at ad skipping sk)");
-    Serial.println("  W \"name\" st en[RW]: Save memory range [st..en] to active drive");
-    Serial.println("  B [addr] | BC     : Toggle breakpoint at addr, list BPs, or Clear all");
-    Serial.println("  K [bank] [RW|WP]  : Switch RAM bank (SuperPET 0-F | 8096 0-3/OFF)");
-    Serial.println("  P                 : Toggle CPU Pause / Resume");
-    Serial.println("  S                 : Single-step 1 instruction (when paused)");
-    Serial.println("  G [addr]          : Go / Resume execution (optional PC)");
-    Serial.println("  I                 : Info (SuperPET/8096 banks, 6702, IEEE-488 drive)");
+    monOut.println("\r\n--- SUPERMON COMMANDS ---");
+    monOut.println("  R                 : Show CPU registers");
+    monOut.println("  ; <vals...>       : Edit regs (; PC SR AC XR YR SP | ; PC CC A B DP X Y U S)");
+    monOut.println("  ; REG=VAL         : Edit single reg (e.g. ; PC=C000 A=41 X=1000)");
+    monOut.println("  M [start] [end]   : Memory hex/ASCII dump");
+    monOut.println("  : addr b0 b1 ...  : Write hex bytes to memory");
+    monOut.println("  D [start] [end]   : Disassemble (native 6502 / 6809)");
+    monOut.println("  A addr mnemonic   : Assemble instruction (native 6502 / 6809)");
+    monOut.println("  F start end byte  : Fill memory range");
+    monOut.println("  T start end dest  : Transfer (copy) memory range");
+    monOut.println("  C start end dest  : Compare memory ranges");
+    monOut.println("  H start end bytes : Hunt (search) for byte sequence");
+    monOut.println("  L \"name\" [ad] [sk]: Load file (PRG header, or raw at ad skipping sk)");
+    monOut.println("  W \"name\" st en[RW]: Save memory range [st..en] to active drive");
+    monOut.println("  B [addr] | BC     : Toggle breakpoint at addr, list BPs, or Clear all");
+    monOut.println("  K [bank] [RW|WP]  : Switch RAM bank (SuperPET 0-F | 8096 0-3/OFF)");
+    monOut.println("  P                 : Toggle CPU Pause / Resume");
+    monOut.println("  S                 : Single-step 1 instruction (when paused)");
+    monOut.println("  G [addr]          : Go / Resume execution (optional PC)");
+    monOut.println("  I                 : Info (SuperPET/8096 banks, 6702, IEEE-488 drive)");
   }
 
   void handleBreakpointCmd(const String& rest) {
@@ -191,26 +241,26 @@ struct Supermon {
 
     if (arg == "C" || arg == "CLEAR") {
       bpCount = 0;
-      Serial.println("ALL BREAKPOINTS CLEARED");
+      monOut.println("ALL BREAKPOINTS CLEARED");
       return;
     }
 
     if (arg.length() == 0) {
       if (bpCount == 0) {
-        Serial.println("NO ACTIVE BREAKPOINTS");
+        monOut.println("NO ACTIVE BREAKPOINTS");
       } else {
-        Serial.print("ACTIVE BREAKPOINTS: ");
+        monOut.print("ACTIVE BREAKPOINTS: ");
         for (uint8_t i = 0; i < bpCount; i++) {
-          Serial.printf("$%04X ", bpList[i]);
+          monOut.printf("$%04X ", bpList[i]);
         }
-        Serial.println();
+        monOut.println();
       }
       return;
     }
 
     uint32_t addr = 0;
     if (!parseHexToken(arg, addr)) {
-      Serial.println("?SYNTAX ERROR (B ADDR | B | BC)");
+      monOut.println("?SYNTAX ERROR (B ADDR | B | BC)");
       return;
     }
     uint16_t target = (uint16_t)addr;
@@ -221,24 +271,24 @@ struct Supermon {
           bpList[j] = bpList[j + 1];
         }
         bpCount = bpCount - 1;
-        Serial.printf("BREAKPOINT REMOVED AT $%04X\r\n", target);
+        monOut.printf("BREAKPOINT REMOVED AT $%04X\r\n", target);
         return;
       }
     }
 
     if (bpCount >= MAX_BREAKPOINTS) {
-      Serial.printf("?MAX %d BREAKPOINTS REACHED\r\n", MAX_BREAKPOINTS);
+      monOut.printf("?MAX %d BREAKPOINTS REACHED\r\n", MAX_BREAKPOINTS);
       return;
     }
 
     bpList[bpCount] = target;
     bpCount = bpCount + 1;
-    Serial.printf("BREAKPOINT SET AT $%04X\r\n", target);
+    monOut.printf("BREAKPOINT SET AT $%04X\r\n", target);
   }
 
   void handleBankCmd(const String& rest) {
     if (hardwareModel != MODEL_SUPERPET && hardwareModel != MODEL_PET_8096) {
-      Serial.println("NO EXPANDED MEMORY IN CURRENT MODEL (4032/8032)");
+      monOut.println("NO EXPANDED MEMORY IN CURRENT MODEL (4032/8032)");
       return;
     }
 
@@ -247,26 +297,26 @@ struct Supermon {
 
     if (hardwareModel == MODEL_SUPERPET) {
       if (n == 0) {
-        Serial.printf("SUPERPET BANK($EFFC)=$%02X (BANK %X at $9000-$9FFF, %s)\r\n",
+        monOut.printf("SUPERPET BANK($EFFC)=$%02X (BANK %X at $9000-$9FFF, %s)\r\n",
                       regSuperBank, regSuperBank & 0x0F,
-                      (regSuperBank & 0x10) ? "R/W" : "WP/READ-ONLY");
+                      (regSuperBank & 0x10) ? "WP/READ-ONLY" : "R/W");
         return;
       }
       uint32_t b = 0;
       if (!parseHexToken(toks[0], b) || b > 0x0F) {
-        Serial.println("?INVALID BANK (SUPERPET: K 0..F [RW|WP])");
+        monOut.println("?INVALID BANK (SUPERPET: K 0..F [RW|WP])");
         return;
       }
       uint8_t newReg = (regSuperBank & 0xF0) | (uint8_t)(b & 0x0F);
       if (n >= 2) {
         toks[1].toUpperCase();
-        if (toks[1] == "WP" || toks[1] == "RO") newReg &= ~0x10;
-        else if (toks[1] == "RW") newReg |= 0x10;
+        if (toks[1] == "WP" || toks[1] == "RO") newReg |= 0x10;
+        else if (toks[1] == "RW") newReg &= ~0x10;
       }
       regSuperBank = newReg;
-      Serial.printf("SUPERPET BANK=$%02X (BANK %X at $9000-$9FFF, %s)\r\n",
+      monOut.printf("SUPERPET BANK=$%02X (BANK %X at $9000-$9FFF, %s)\r\n",
                     regSuperBank, regSuperBank & 0x0F,
-                    (regSuperBank & 0x10) ? "R/W" : "WP/READ-ONLY");
+                    (regSuperBank & 0x10) ? "WP/READ-ONLY" : "R/W");
       return;
     }
 
@@ -275,44 +325,44 @@ struct Supermon {
         bool enabled = (reg8096Ctrl & 0x80) != 0;
         uint8_t loBank = (reg8096Ctrl & 0x04) ? 1 : 0;
         uint8_t hiBank = (reg8096Ctrl & 0x08) ? 3 : 2;
-        Serial.printf("8096 CTRL($FFF0)=$%02X (%s | $9000-$BFFF=BANK %d, $C000-$FFFF=BANK %d)\r\n",
+        monOut.printf("8096 CTRL($FFF0)=$%02X (%s | $9000-$BFFF=BANK %d, $C000-$FFFF=BANK %d)\r\n",
                       reg8096Ctrl, enabled ? "ENABLED" : "OFF", loBank, hiBank);
         return;
       }
       toks[0].toUpperCase();
       if (toks[0] == "OFF") {
         reg8096Ctrl = 0x00;
-        Serial.println("8096 EXPANSION RAM OFF ($FFF0=$00)");
+        monOut.println("8096 EXPANSION RAM OFF ($FFF0=$00)");
         return;
       }
       uint32_t b = 0;
       if (!parseHexToken(toks[0], b) || b > 3) {
-        Serial.println("?INVALID BANK (8096: K 0..3 | K OFF)");
+        monOut.println("?INVALID BANK (8096: K 0..3 | K OFF)");
         return;
       }
       uint8_t ctrl = 0xC0;
       if (b == 1 || b == 3) ctrl |= 0x04;
       if (b == 2 || b == 3) ctrl |= 0x08;
       reg8096Ctrl = ctrl;
-      Serial.printf("8096 EXPANSION BANK %lu ACTIVE ($FFF0=$%02X)\r\n", (unsigned long)b, reg8096Ctrl);
+      monOut.printf("8096 EXPANSION BANK %lu ACTIVE ($FFF0=$%02X)\r\n", (unsigned long)b, reg8096Ctrl);
     }
   }
 
   void printSystemInfo() {
-    Serial.printf("\r\nMODEL=%d | CPU=%s | PAUSED=%d | 80COL=%d | BPs=%u\r\n",
+    monOut.printf("\r\nMODEL=%d | CPU=%s | PAUSED=%d | 80COL=%d | BPs=%u\r\n",
                   hardwareModel, cpu6809Active ? "6809" : "6502",
                   emuPaused ? 1 : 0, is80ColMode ? 1 : 0, bpCount);
     if (hardwareModel == MODEL_SUPERPET) {
-      Serial.printf("SUPERPET: BANK($EFFC)=$%02X  CTRL($EFFE)=$%02X  6702=$%02X\r\n",
+      monOut.printf("SUPERPET: BANK($EFFC)=$%02X  CTRL($EFFE)=$%02X  6702=$%02X\r\n",
                     regSuperBank, regSuperCtrl, dongle6702.val);
     } else if (hardwareModel == MODEL_PET_8096) {
-      Serial.printf("PET 8096: CTRL($FFF0)=$%02X\r\n", reg8096Ctrl);
+      monOut.printf("PET 8096: CTRL($FFF0)=$%02X\r\n", reg8096Ctrl);
     } else {
-      Serial.println("EXPANSION RAM: NONE (STANDARD 32K PET)");
+      monOut.println("EXPANSION RAM: NONE (STANDARD 32K PET)");
     }
-    Serial.printf("DRIVE #8: '%s' | STATUS: %s",
+    monOut.printf("DRIVE #8: '%s' | STATUS: %s",
                   drive2031.activeDrive.c_str(), drive2031.statusMsg.c_str());
-    Serial.printf("IEEE2031: SA=$%02X | SENT=%u B | D64STREAM=%d (T=%u S=%u POS=%u/%u)\r\n",
+    monOut.printf("IEEE2031: SA=$%02X | SENT=%u B | D64STREAM=%d (T=%u S=%u POS=%u/%u)\r\n",
                   drive2031.secAddr, (unsigned)drive2031.talkByteCount,
                   drive2031.isD64Stream ? 1 : 0,
                   drive2031.d64CurT, drive2031.d64CurS,
@@ -321,8 +371,8 @@ struct Supermon {
 
   void printRegisters() {
     if (cpu6809Active) {
-      Serial.println("\r\n   PC  CC  A  B DP    X    Y    U    S  [EFHINZVC]");
-      Serial.printf("; %04X %02X %02X %02X %02X %04X %04X %04X %04X   %c%c%c%c%c%c%c%c\r\n",
+      monOut.println("\r\n   PC  CC  A  B DP    X    Y    U    S  [EFHINZVC]");
+      monOut.printf("; %04X %02X %02X %02X %02X %04X %04X %04X %04X   %c%c%c%c%c%c%c%c\r\n",
                     cpu6809.PC, cpu6809.CC, cpu6809.A, cpu6809.B, cpu6809.DP,
                     cpu6809.X, cpu6809.Y, cpu6809.U, cpu6809.S,
                     (cpu6809.CC & 0x80) ? '1' : '0',
@@ -334,8 +384,8 @@ struct Supermon {
                     (cpu6809.CC & 0x02) ? '1' : '0',
                     (cpu6809.CC & 0x01) ? '1' : '0');
     } else {
-      Serial.println("\r\n   PC  SR AC XR YR SP  [NV-BDIZC]");
-      Serial.printf("; %04X %02X %02X %02X %02X %02X   %c%c%c%c%c%c%c%c\r\n",
+      monOut.println("\r\n   PC  SR AC XR YR SP  [NV-BDIZC]");
+      monOut.printf("; %04X %02X %02X %02X %02X %02X   %c%c%c%c%c%c%c%c\r\n",
                     cpu.PC, cpu.P, cpu.A, cpu.X, cpu.Y, cpu.SP,
                     (cpu.P & 0x80) ? '1' : '0',
                     (cpu.P & 0x40) ? '1' : '0',
@@ -394,7 +444,7 @@ struct Supermon {
     uint32_t vals[12];
     for (int i = 0; i < n; i++) {
       if (!parseHexToken(toks[i], vals[i])) {
-        Serial.println("?SYNTAX ERROR");
+        monOut.println("?SYNTAX ERROR");
         return;
       }
     }
@@ -423,25 +473,25 @@ struct Supermon {
   void dumpMemory(uint16_t start, uint16_t end) {
     uint32_t addr = start;
     while (addr <= end) {
-      Serial.printf("\r\n: %04X ", (uint16_t)addr);
+      monOut.printf("\r\n: %04X ", (uint16_t)addr);
       char asc[17];
       for (int i = 0; i < 16; i++) {
         if (addr + i <= end) {
           uint8_t b = pet_read((uint16_t)(addr + i));
-          Serial.printf("%02X ", b);
+          monOut.printf("%02X ", b);
           uint8_t c = b & 0x7F;
           asc[i] = (c >= 0x20 && c <= 0x7E) ? (char)c : '.';
         } else {
-          Serial.print("   ");
+          monOut.print("   ");
           asc[i] = ' ';
         }
       }
       asc[16] = '\0';
-      Serial.print(" ");
-      Serial.print(asc);
+      monOut.print(" ");
+      monOut.print(asc);
       addr += 16;
     }
-    Serial.println();
+    monOut.println();
     lastAddr = (uint16_t)(end + 1);
   }
 
@@ -585,7 +635,7 @@ struct Supermon {
     for (uint32_t a = start; a <= end; a++) {
       pet_write((uint16_t)a, val);
     }
-    Serial.printf("FILLED $%04X-$%04X WITH $%02X\r\n", start, end, val);
+    monOut.printf("FILLED $%04X-$%04X WITH $%02X\r\n", start, end, val);
   }
 
   void transferMemory(uint16_t start, uint16_t end, uint16_t dest) {
@@ -599,7 +649,7 @@ struct Supermon {
         pet_write((uint16_t)(dest + i), pet_read((uint16_t)(start + i)));
       }
     }
-    Serial.printf("TRANSFERRED %lu BYTES TO $%04X\r\n", (unsigned long)len, dest);
+    monOut.printf("TRANSFERRED %lu BYTES TO $%04X\r\n", (unsigned long)len, dest);
   }
 
   void compareMemory(uint16_t start, uint16_t end, uint16_t dest) {
@@ -609,15 +659,15 @@ struct Supermon {
       uint8_t b1 = pet_read((uint16_t)(start + i));
       uint8_t b2 = pet_read((uint16_t)(dest + i));
       if (b1 != b2) {
-        Serial.printf("DIFF %04X (%02X) != %04X (%02X)\r\n",
+        monOut.printf("DIFF %04X (%02X) != %04X (%02X)\r\n",
                       (uint16_t)(start + i), b1, (uint16_t)(dest + i), b2);
         if (++diffs >= 32) {
-          Serial.println("...MAX 32 DIFFS SHOWN");
+          monOut.println("...MAX 32 DIFFS SHOWN");
           break;
         }
       }
     }
-    if (diffs == 0) Serial.println("MATCH OK");
+    if (diffs == 0) monOut.println("MATCH OK");
   }
 
   void huntMemory(uint16_t start, uint16_t end, const uint8_t* pat, int patLen) {
@@ -632,11 +682,11 @@ struct Supermon {
         }
       }
       if (ok) {
-        Serial.printf("FOUND AT $%04X\r\n", (uint16_t)a);
+        monOut.printf("FOUND AT $%04X\r\n", (uint16_t)a);
         if (++hits >= 32) break;
       }
     }
-    if (hits == 0) Serial.println("NOT FOUND");
+    if (hits == 0) monOut.println("NOT FOUND");
   }
 
   void disassembleRange(uint16_t start, uint16_t end, bool use6809) {
@@ -646,10 +696,10 @@ struct Supermon {
       uint16_t len = use6809
                        ? disasm6809((uint16_t)pc, line, sizeof(line))
                        : disasm6502((uint16_t)pc, line, sizeof(line));
-      Serial.printf("\r\n. %s", line);
+      monOut.printf("\r\n. %s", line);
       pc += len;
     }
-    Serial.println();
+    monOut.println();
     lastAddr = (uint16_t)pc;
   }
 
@@ -657,7 +707,7 @@ struct Supermon {
     String arg = rest;
     arg.trim();
     if (arg.length() == 0) {
-      Serial.println("?SYNTAX ERROR (L \"NAME\" [ADDR] [SKIP])");
+      monOut.println("?SYNTAX ERROR (L \"NAME\" [ADDR] [SKIP])");
       return;
     }
 
@@ -666,7 +716,7 @@ struct Supermon {
     if (arg.startsWith("\"")) {
       int q2 = arg.indexOf('"', 1);
       if (q2 <= 1) {
-        Serial.println("?SYNTAX ERROR (MISSING QUOTE)");
+        monOut.println("?SYNTAX ERROR (MISSING QUOTE)");
         return;
       }
       fname = arg.substring(1, q2);
@@ -687,14 +737,14 @@ struct Supermon {
 
     if (n >= 1) {
       if (!parseHexToken(toks[0], customAddr) || customAddr > 0xFFFF) {
-        Serial.println("?INVALID ADDRESS");
+        monOut.println("?INVALID ADDRESS");
         return;
       }
       hasCustomAddr = true;
     }
     if (n >= 2) {
       if (!parseHexToken(toks[1], skipBytes)) {
-        Serial.println("?INVALID SKIP COUNT");
+        monOut.println("?INVALID SKIP COUNT");
         return;
       }
     }
@@ -705,7 +755,7 @@ struct Supermon {
 
     if (drive2031.isD64Mounted()) {
       if (!drive2031.d64ReadPrg(fname, true) || drive2031.prgMemLen == 0) {
-        Serial.printf("?FILE NOT FOUND IN D64: %s\r\n", fname.c_str());
+        monOut.printf("?FILE NOT FOUND IN D64: %s\r\n", fname.c_str());
         emuPaused = wasPaused;
         return;
       }
@@ -717,7 +767,7 @@ struct Supermon {
         startAddr = (uint16_t)customAddr;
       } else {
         if (idx + 2 > totalLen) {
-          Serial.println("?FILE TOO SHORT FOR PRG HEADER");
+          monOut.println("?FILE TOO SHORT FOR PRG HEADER");
           drive2031.isMemPrg = false;
           emuPaused = wasPaused;
           return;
@@ -740,7 +790,7 @@ struct Supermon {
         finalizeBasicPointers(startAddr, (uint16_t)ptr);
       }
       lastAddr = (uint16_t)ptr;
-      Serial.printf("LOADED %lu BYTES ($%04X-$%04X) FROM D64 '%s' (TOTAL FILE=%u B)\r\n",
+      monOut.printf("LOADED %lu BYTES ($%04X-$%04X) FROM D64 '%s' (TOTAL FILE=%u B)\r\n",
                     (unsigned long)loaded, startAddr,
                     (uint16_t)(loaded > 0 ? ptr - 1 : startAddr),
                     fname.c_str(), (unsigned)totalLen);
@@ -751,7 +801,7 @@ struct Supermon {
     String path = drive2031.resolvePath(fname);
     File f = LittleFS.open(path, "r");
     if (!f) {
-      Serial.printf("?FILE NOT FOUND: %s\r\n", path.c_str());
+      monOut.printf("?FILE NOT FOUND: %s\r\n", path.c_str());
       emuPaused = wasPaused;
       return;
     }
@@ -764,7 +814,7 @@ struct Supermon {
       startAddr = (uint16_t)customAddr;
     } else {
       if (f.available() < 2) {
-        Serial.println("?FILE TOO SHORT FOR PRG HEADER");
+        monOut.println("?FILE TOO SHORT FOR PRG HEADER");
         f.close();
         emuPaused = wasPaused;
         return;
@@ -787,7 +837,7 @@ struct Supermon {
       finalizeBasicPointers(startAddr, (uint16_t)ptr);
     }
     lastAddr = (uint16_t)ptr;
-    Serial.printf("LOADED %lu BYTES ($%04X-$%04X) FROM '%s' (TOTAL FILE=%u B)\r\n",
+    monOut.printf("LOADED %lu BYTES ($%04X-$%04X) FROM '%s' (TOTAL FILE=%u B)\r\n",
                   (unsigned long)loaded, startAddr,
                   (uint16_t)(loaded > 0 ? ptr - 1 : startAddr),
                   path.c_str(), (unsigned)totalLen);
@@ -796,14 +846,14 @@ struct Supermon {
 
   void saveFileCmd(const String& rest) {
     if (!drive2031.ensurePrgBuf()) {
-      Serial.println("?OUT OF MEMORY");
+      monOut.println("?OUT OF MEMORY");
       return;
     }
 
     String arg = rest;
     arg.trim();
     if (arg.length() == 0) {
-      Serial.println("?SYNTAX ERROR (W \"NAME\" START END [RAW])");
+      monOut.println("?SYNTAX ERROR (W \"NAME\" START END [RAW])");
       return;
     }
 
@@ -812,7 +862,7 @@ struct Supermon {
     if (arg.startsWith("\"")) {
       int q2 = arg.indexOf('"', 1);
       if (q2 <= 1) {
-        Serial.println("?SYNTAX ERROR (MISSING QUOTE)");
+        monOut.println("?SYNTAX ERROR (MISSING QUOTE)");
         return;
       }
       fname = arg.substring(1, q2);
@@ -830,7 +880,7 @@ struct Supermon {
     uint32_t startAddr = 0, endAddr = 0;
     if (n < 2 || !parseHexToken(toks[0], startAddr) || !parseHexToken(toks[1], endAddr) ||
         startAddr > 0xFFFF || endAddr > 0xFFFF || endAddr < startAddr) {
-      Serial.println("?SYNTAX ERROR (W \"NAME\" START END [RAW])");
+      monOut.println("?SYNTAX ERROR (W \"NAME\" START END [RAW])");
       return;
     }
 
@@ -843,7 +893,7 @@ struct Supermon {
     uint32_t dataLen = endAddr - startAddr + 1;
     uint32_t totalBytes = dataLen + (rawMode ? 0 : 2);
     if (totalBytes > Commodore2031::PRG_BUF_SIZE) {
-      Serial.println("?RANGE TOO LARGE (MAX 32KB)");
+      monOut.println("?RANGE TOO LARGE (MAX 32KB)");
       return;
     }
 
@@ -856,15 +906,17 @@ struct Supermon {
       drive2031.prgMemBuf[p++] = pet_read((uint16_t)a);
     }
 
+       beginSafeFlashOp();
     if (drive2031.isD64Mounted()) {
       String target = fname;
       if (!target.startsWith("@")) target = "@0:" + target;
       if (drive2031.d64WritePrg(target, drive2031.prgMemBuf, p)) {
-        Serial.printf("SAVED %u BYTES ($%04X-$%04X) TO D64 '%s'\r\n",
+        monOut.printf("SAVED %u BYTES ($%04X-$%04X) TO D64 '%s'\r\n",
                       (unsigned)p, (uint16_t)startAddr, (uint16_t)endAddr, fname.c_str());
       } else {
-        Serial.println("?D64 WRITE ERROR / DISK FULL");
+        monOut.println("?D64 WRITE ERROR / DISK FULL");
       }
+      endSafeFlashOp();
       return;
     }
 
@@ -877,13 +929,15 @@ struct Supermon {
 
     File f = LittleFS.open(fullPath, "w");
     if (!f) {
-      Serial.printf("?FILE OPEN ERROR: %s\r\n", fullPath.c_str());
+      monOut.printf("?FILE OPEN ERROR: %s\r\n", fullPath.c_str());
+      endSafeFlashOp();
       return;
     }
     size_t written = f.write(drive2031.prgMemBuf, p);
     f.flush();
     f.close();
-    Serial.printf("SAVED %u BYTES ($%04X-$%04X) TO '%s'\r\n",
+    endSafeFlashOp();
+    monOut.printf("SAVED %u BYTES ($%04X-$%04X) TO '%s'\r\n",
                   (unsigned)written, (uint16_t)startAddr, (uint16_t)endAddr, fullPath.c_str());
   }
 
@@ -922,7 +976,7 @@ struct Supermon {
 
     if (cmd == 'P') {
       emuPaused = !emuPaused;
-      Serial.printf("\r\nCPU %s\r\n", emuPaused ? "PAUSED" : "RUNNING");
+      monOut.printf("\r\nCPU %s\r\n", emuPaused ? "PAUSED" : "RUNNING");
       if (emuPaused) printRegisters();
       return;
     }
@@ -944,7 +998,7 @@ struct Supermon {
 
     if (cmd == 'S') {
       if (!emuPaused) {
-        Serial.println("?PRESS P TO PAUSE BEFORE STEPPING");
+        monOut.println("?PRESS P TO PAUSE BEFORE STEPPING");
         return;
       }
       if (cpu6809Active) cpu6809.step();
@@ -954,7 +1008,7 @@ struct Supermon {
       uint16_t pc = cpu6809Active ? cpu6809.PC : cpu.PC;
       if (cpu6809Active) disasm6809(pc, line, sizeof(line));
       else disasm6502(pc, line, sizeof(line));
-      Serial.printf(". %s\r\n", line);
+      monOut.printf(". %s\r\n", line);
       return;
     }
 
@@ -972,7 +1026,7 @@ struct Supermon {
         else cpu.step();
       }
       emuPaused = false;
-      Serial.println("GO");
+      monOut.println("GO");
       return;
     }
 
@@ -983,9 +1037,9 @@ struct Supermon {
       if (n >= 2 && parseHexToken(toks[0], addr)) {
         int idx = rest.indexOf(toks[0]) + toks[0].length();
         writeBytes((uint16_t)addr, rest.substring(idx));
-        Serial.printf("WROTE %d BYTES AT $%04X\r\n", n - 1, (uint16_t)addr);
+        monOut.printf("WROTE %d BYTES AT $%04X\r\n", n - 1, (uint16_t)addr);
       } else {
-        Serial.println("?SYNTAX ERROR");
+        monOut.println("?SYNTAX ERROR");
       }
       return;
     }
@@ -994,8 +1048,8 @@ struct Supermon {
       String toks[4];
       int n = splitTokens(rest, toks, 4);
       uint32_t s = lastAddr, e = lastAddr + 0x7F;
-      if (n >= 1 && !parseHexToken(toks[0], s)) { Serial.println("?SYNTAX ERROR"); return; }
-      if (n >= 2 && !parseHexToken(toks[1], e)) { Serial.println("?SYNTAX ERROR"); return; }
+      if (n >= 1 && !parseHexToken(toks[0], s)) { monOut.println("?SYNTAX ERROR"); return; }
+      if (n >= 2 && !parseHexToken(toks[1], e)) { monOut.println("?SYNTAX ERROR"); return; }
       if (n == 1) e = s + 0x7F;
       dumpMemory((uint16_t)s, (uint16_t)e);
       return;
@@ -1010,8 +1064,8 @@ struct Supermon {
       String toks[4];
       int n = splitTokens(dArgs, toks, 4);
       uint32_t s = lastAddr, e = lastAddr + 0x1F;
-      if (n >= 1 && !parseHexToken(toks[0], s)) { Serial.println("?SYNTAX ERROR"); return; }
-      if (n >= 2 && !parseHexToken(toks[1], e)) { Serial.println("?SYNTAX ERROR"); return; }
+      if (n >= 1 && !parseHexToken(toks[0], s)) { monOut.println("?SYNTAX ERROR"); return; }
+      if (n >= 2 && !parseHexToken(toks[1], e)) { monOut.println("?SYNTAX ERROR"); return; }
       if (n == 1) e = s + 0x1F;
       disassembleRange((uint16_t)s, (uint16_t)e, use6809);
       return;
@@ -1019,16 +1073,16 @@ struct Supermon {
 
     if (cmd == 'A') {
       int sp = rest.indexOf(' ');
-      if (sp <= 0) { Serial.println("?SYNTAX ERROR (A ADDR INST)"); return; }
+      if (sp <= 0) { monOut.println("?SYNTAX ERROR (A ADDR INST)"); return; }
       uint32_t addr = 0;
-      if (!parseHexToken(rest.substring(0, sp), addr)) { Serial.println("?SYNTAX ERROR"); return; }
+      if (!parseHexToken(rest.substring(0, sp), addr)) { monOut.println("?SYNTAX ERROR"); return; }
       String inst = rest.substring(sp + 1);
       uint8_t bytes[6];
       int len = cpu6809Active
                   ? asm6809((uint16_t)addr, inst, bytes)
                   : asm6502((uint16_t)addr, inst, bytes);
       if (len <= 0) {
-        Serial.println("?ASSEMBLE ERROR");
+        monOut.println("?ASSEMBLE ERROR");
         return;
       }
       for (int i = 0; i < len; i++) {
@@ -1037,7 +1091,7 @@ struct Supermon {
       char line[80];
       if (cpu6809Active) disasm6809((uint16_t)addr, line, sizeof(line));
       else disasm6502((uint16_t)addr, line, sizeof(line));
-      Serial.printf("A %s\r\nNEXT: $%04X\r\n", line, (uint16_t)(addr + len));
+      monOut.printf("A %s\r\nNEXT: $%04X\r\n", line, (uint16_t)(addr + len));
       lastAddr = (uint16_t)(addr + len);
       return;
     }
@@ -1047,7 +1101,7 @@ struct Supermon {
       int n = splitTokens(rest, toks, 4);
       uint32_t a1 = 0, a2 = 0, a3 = 0;
       if (n < 3 || !parseHexToken(toks[0], a1) || !parseHexToken(toks[1], a2) || !parseHexToken(toks[2], a3)) {
-        Serial.println("?SYNTAX ERROR");
+        monOut.println("?SYNTAX ERROR");
         return;
       }
       if (cmd == 'F') fillMemory((uint16_t)a1, (uint16_t)a2, (uint8_t)a3);
@@ -1061,42 +1115,76 @@ struct Supermon {
       int n = splitTokens(rest, toks, 20);
       uint32_t s = 0, e = 0;
       if (n < 3 || !parseHexToken(toks[0], s) || !parseHexToken(toks[1], e)) {
-        Serial.println("?SYNTAX ERROR");
+        monOut.println("?SYNTAX ERROR");
         return;
       }
       uint8_t pat[16];
       int pLen = 0;
       for (int i = 2; i < n && pLen < 16; i++) {
         uint32_t b = 0;
-        if (!parseHexToken(toks[i], b)) { Serial.println("?SYNTAX ERROR"); return; }
+        if (!parseHexToken(toks[i], b)) { monOut.println("?SYNTAX ERROR"); return; }
         pat[pLen++] = (uint8_t)b;
       }
       huntMemory((uint16_t)s, (uint16_t)e, pat, pLen);
       return;
     }
 
-    Serial.println("?UNKNOWN COMMAND (TYPE ? FOR HELP)");
+    monOut.println("?UNKNOWN COMMAND (TYPE ? FOR HELP)");
+  }
+
+  String executeWebCommand(const String& rawLine) {
+    monOut.beginCapture();
+    executeCommand(rawLine);
+    String res = monOut.endCapture();
+    if (res.length() == 0) res = "OK";
+    return res;
   }
 
   void poll() {
     if (bpJustHit) {
       bpJustHit = false;
-      Serial.printf("\r\n*** BREAKPOINT HIT AT $%04X ***", bpHitAddr);
+      monOut.printf("\r\n*** BREAKPOINT HIT AT $%04X ***", bpHitAddr);
       printRegisters();
       char line[80];
       if (cpu6809Active) disasm6809(bpHitAddr, line, sizeof(line));
       else disasm6502(bpHitAddr, line, sizeof(line));
-      Serial.printf(". %s\r\n", line);
+      monOut.printf(". %s\r\n", line);
       printPrompt();
     }
 
     while (Serial.available() > 0) {
       char c = (char)Serial.read();
-      if (c == '\r' || c == '\n') {
+
+      if (escState == 1) {
+        escState = (c == '[') ? 2 : 0;
+        continue;
+      }
+      if (escState == 2) {
+        escState = 0;
+        if (c == 'A' && histCount > 0) {
+          if (histPos + 1 < histCount) histPos++;
+          replaceInputLine(cmdHist[histPos]);
+        } else if (c == 'B') {
+          if (histPos > 0) {
+            histPos--;
+            replaceInputLine(cmdHist[histPos]);
+          } else if (histPos == 0) {
+            histPos = -1;
+            replaceInputLine("");
+          }
+        }
+        continue;
+      }
+
+      if (c == 0x1B) {
+        escState = 1;
+      } else if (c == '\r' || c == '\n') {
         if (lineBuf.length() > 0) {
           Serial.println();
+          addHistory(lineBuf);
           executeCommand(lineBuf);
           lineBuf = "";
+          histPos = -1;
           printPrompt();
         }
       } else if (c == 0x08 || c == 0x7F) {
@@ -1112,6 +1200,7 @@ struct Supermon {
       }
     }
   }
+
 };
 // ============================================================================
 //  NATIVE MOTOROLA 6809 DISASSEMBLER & SINGLE-LINE ASSEMBLER
@@ -1196,7 +1285,7 @@ inline void format6809RegList(uint8_t mask, bool isU, char* buf, size_t len) {
   }
 }
 
-uint16_t disasm6809(uint16_t pc, char* outBuf, size_t outLen) {
+inline uint16_t disasm6809(uint16_t pc, char* outBuf, size_t outLen) {
   enum M68 { INH,
              IMM8,
              IMM16,
@@ -1426,7 +1515,7 @@ uint16_t disasm6809(uint16_t pc, char* outBuf, size_t outLen) {
 }
 
 // --- Native 6809 Single-Line Assembler ---
-int asm6809(uint16_t pc, const String& inst, uint8_t* outBytes) {
+inline int asm6809(uint16_t pc, const String& inst, uint8_t* outBytes) {
   String s = inst;
   s.trim();
   s.toUpperCase();
